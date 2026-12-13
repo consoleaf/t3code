@@ -410,6 +410,11 @@ export function openCodeVariant(selection: ModelSelection): string | undefined {
   return variant === DEFAULT_VARIANT_CHOICE_ID ? undefined : variant;
 }
 
+/** The thread's selected OpenCode agent (model-selection `agent` option), if any. */
+export function openCodeAgent(selection: ModelSelection): string | undefined {
+  return getModelSelectionStringOptionValue(selection, "agent");
+}
+
 export function openCodeQuestionId(
   index: number,
   question: QuestionRequest["questions"][number],

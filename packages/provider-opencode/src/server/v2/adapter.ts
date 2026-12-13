@@ -827,8 +827,11 @@ const sameModel = (left: ModelRef, right: ModelRef | undefined) =>
   left.id === right?.id &&
   (left.variant ?? "default") === (right?.variant ?? "default");
 
+// The v2 rewrite dropped the V1 adapter's model-selection `agent` option read
+// (v1 adapter.ts turnPromptOptions), leaving only the plan/build fallback; restore it.
 const agentFor = (input: ProviderAdapter.ProviderAdapterV2TurnInput) =>
-  input.runtimePolicy.interactionMode === "plan" ? "plan" : "build";
+  OpenCodeRuntime.openCodeAgent(input.modelSelection) ??
+  (input.runtimePolicy.interactionMode === "plan" ? "plan" : "build");
 
 const commandOf = (text: string) => {
   const match = /^\/(\S+)(?:\s+([\s\S]*))?$/.exec(text.trim());
@@ -5472,7 +5475,9 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
                   }),
                 });
               }
-              // Switch to the plan agent before writing rules to retain its own path allows.
+              // Switch to the thread's selected agent (model-selection agent option,
+              // else plan mode's plan, else the assumed build default) before writing
+              // rules to retain its own path allows.
               const agent = agentFor(turnInput);
               if (agent !== state.agent) {
                 yield* client.session.switchAgent({
