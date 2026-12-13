@@ -25,6 +25,8 @@ import {
   checkOpenCodeProviderStatus,
   makeOpenCode2CatalogWatch,
   makeOpenCode2ModelLoader,
+  openCode2ProviderModels,
+  type OpenCode2AgentListing,
   type OpenCode2Model,
 } from "./status.ts";
 import { readOpenCodeGoUsageLimits } from "./usageLimits.ts";
@@ -397,6 +399,7 @@ const checkProvider = Effect.fn("checkProvider")(function* (
         cwd,
         probe,
         openCode2Models,
+        Effect.succeed([]),
         environment,
         compatibility,
       ).pipe(Effect.provideService(OpenCodeServerOwner.OpenCodeServerOwner, serverOwner));
@@ -405,6 +408,44 @@ const checkProvider = Effect.fn("checkProvider")(function* (
 });
 
 it.layer(layerTest)("checkOpenCodeProviderStatus", (it) => {
+  it("serves the model-picker agent option from the server's agent roster", () => {
+    const catalog: ReadonlyArray<OpenCode2Model> = [
+      {
+        providerID: "zai-coding-plan",
+        id: "glm-5.3-flash",
+        name: "GLM-5.3-Flash",
+        variants: [{ id: "low" }],
+      },
+    ];
+    const agents: ReadonlyArray<OpenCode2AgentListing> = [
+      { id: "sisyphus", name: "Sisyphus", mode: "primary", hidden: false },
+      { id: "build", name: "Build", mode: "primary", hidden: true },
+      { id: "kibitzer-recall", name: "Kibitzer", mode: "subagent", hidden: false },
+    ];
+    const models = openCode2ProviderModels({ customModels: [] }, catalog, agents);
+    const option = models[0]?.capabilities?.optionDescriptors?.find(
+      (descriptor) => descriptor.id === "agent",
+    );
+    // Only primary, non-hidden agents are offered; the first one is the default.
+    NodeAssert.equal(option?.type, "select");
+    if (option?.type !== "select") return;
+    NodeAssert.deepEqual(
+      option.options.map((choice) => choice.id),
+      ["sisyphus"],
+    );
+    NodeAssert.equal(option.currentValue, "sisyphus");
+    NodeAssert.equal(
+      models[0]?.capabilities?.optionDescriptors?.some((descriptor) => descriptor.id === "variant"),
+      true,
+    );
+    NodeAssert.equal(
+      openCode2ProviderModels({ customModels: [] }, catalog, []).some((model) =>
+        model.capabilities?.optionDescriptors?.some((descriptor) => descriptor.id === "agent"),
+      ),
+      false,
+    );
+  });
+
   it.effect("keeps an empty legacy catalog retryable until connected providers list models", () =>
     Effect.gen(function* () {
       const upstream = { id: "openai", name: "OpenAI", models: {} };

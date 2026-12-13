@@ -40,7 +40,11 @@ import { ProviderDriverError } from "@t3tools/provider-core/server/errors";
 import { openCodeUsageReader, type OpenCodeUsageReaderEnv } from "./usage.ts";
 import { withUsageAccess } from "@t3tools/provider-core/server/usageLimits";
 import { readOpenCodeGoUsageLimits } from "./usageLimits.ts";
-import { loadOpenCode2Catalog, loadOpenCode2DirectoryCatalog } from "./openCode2Catalog.ts";
+import {
+  loadOpenCode2Agents,
+  loadOpenCode2Catalog,
+  loadOpenCode2DirectoryCatalog,
+} from "./openCode2Catalog.ts";
 import {
   checkOpenCodeProviderStatus,
   followOpenCode2Scans,
@@ -56,6 +60,7 @@ import {
   openCodeProviderModels,
   readSettledOpenCode2Catalog,
   withOpenCode2Catalog,
+  type OpenCode2AgentListing,
   type OpenCode2Model,
 } from "./status.ts";
 import { makeManagedServerProvider } from "@t3tools/provider-core/server/managedProvider";
@@ -491,6 +496,12 @@ export const OpenCodeDriver: ProviderDriver<
       ),
       processEnv,
     );
+    // The model-picker agent option needs the server's agent roster; a failed read only hides it.
+    const openCode2AgentRoster = openCode2Server
+      .withConnection((connection) =>
+        loadOpenCode2Agents(connection.client, machineDirectory(connection)),
+      )
+      .pipe(Effect.orElseSucceed((): ReadonlyArray<OpenCode2AgentListing> => []));
     const listOpenCode2Workspace = (cwd: string) =>
       openCode2Server.withConnection((connection) =>
         Effect.gen(function* () {
@@ -625,6 +636,7 @@ export const OpenCodeDriver: ProviderDriver<
           host.paths.cwd,
           runtimeProbe.refresh,
           loadOpenCode2Models,
+          openCode2AgentRoster,
           processEnv,
           host.compatibility,
         ).pipe(
@@ -773,6 +785,7 @@ export const OpenCodeDriver: ProviderDriver<
       }) {
         let enriched = snapshot;
         let catalog: ReadonlyArray<OpenCode2Model> | undefined;
+        let agents: ReadonlyArray<OpenCode2AgentListing> = [];
         let advisoryReady = false;
         // Each publication replaces the whole snapshot, so both sources publish their combination.
         const publishing = Semaphore.makeUnsafe(1);
@@ -781,7 +794,7 @@ export const OpenCodeDriver: ProviderDriver<
             publishSnapshot(
               catalog === undefined
                 ? enriched
-                : withOpenCode2Catalog(enriched, effectiveConfig, catalog),
+                : withOpenCode2Catalog(enriched, effectiveConfig, catalog, agents),
             ),
           ),
         );
@@ -812,10 +825,16 @@ export const OpenCodeDriver: ProviderDriver<
                     }),
               ),
             ),
-            Stream.runForEach(catalogWatch.changes, (listed) => {
-              catalog = listed;
-              return advisoryReady ? publish : Effect.void;
-            }),
+            Stream.runForEach(catalogWatch.changes, (listed) =>
+              Effect.gen(function* () {
+                catalog = listed;
+                // Server models moved: re-list agents so a late roster still reaches the picker.
+                // Agents live only in v2 flows (this watch, the version-gated check) so a 1.x
+                // binary never pays a v2 server connection.
+                agents = yield* openCode2AgentRoster;
+                return advisoryReady ? publish : Effect.void;
+              }),
+            ),
           ],
           { concurrency: "unbounded", discard: true },
         );
@@ -864,23 +883,32 @@ export const OpenCodeDriver: ProviderDriver<
                       openCode2Server
                         .withConnection(({ client, events, url }) => {
                           const read = loadOpenCode2DirectoryCatalog(client, cwd);
-                          return readSettledOpenCode2Catalog(read, processEnv).pipe(
-                            Effect.tap((settled) =>
-                              catalogWatch.follow(url, events, read, {
-                                cwd,
-                                ...Option.match(settled, {
-                                  onNone: () => ({}),
-                                  onSome: (catalog) => ({ settled: catalog }),
-                                }),
-                              }),
-                            ),
+                          return Effect.all(
+                            {
+                              settled: readSettledOpenCode2Catalog(read, processEnv).pipe(
+                                Effect.tap((settled) =>
+                                  catalogWatch.follow(url, events, read, {
+                                    cwd,
+                                    ...Option.match(settled, {
+                                      onNone: () => ({}),
+                                      onSome: (catalog) => ({ settled: catalog }),
+                                    }),
+                                  }),
+                                ),
+                              ),
+                              agents: loadOpenCode2Agents(client, cwd),
+                            },
+                            { concurrency: "unbounded" },
                           );
                         })
                         .pipe(
-                          Effect.orElseSucceed(() => Option.none<ReadonlyArray<OpenCode2Model>>()),
-                          Effect.map(
-                            Option.map((catalog) =>
-                              openCode2ProviderModels(effectiveConfig, catalog),
+                          Effect.orElseSucceed(() => ({
+                            settled: Option.none<ReadonlyArray<OpenCode2Model>>(),
+                            agents: [] as ReadonlyArray<OpenCode2AgentListing>,
+                          })),
+                          Effect.map(({ settled, agents }) =>
+                            Option.map(settled, (catalog) =>
+                              openCode2ProviderModels(effectiveConfig, catalog, agents),
                             ),
                           ),
                         ),

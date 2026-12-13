@@ -1,8 +1,9 @@
 import type { OpenCodeClient } from "@opencode/client/effect";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 
 import * as OpenCodeRuntime from "./OpenCodeRuntime.ts";
-import { openCodePrice, type OpenCode2Model } from "./status.ts";
+import { openCodePrice, type OpenCode2AgentListing, type OpenCode2Model } from "./status.ts";
 
 // Cold catalogs take seconds; model reads already retry empty catalogs.
 const PROVIDER_NAME_TIMEOUT = "3 seconds";
@@ -71,3 +72,28 @@ export const loadOpenCode2DirectoryCatalog = Effect.fn(
 )((client: OpenCodeClient, directory: string | undefined) =>
   readCatalog(client, directory, listProviders(client, directory)),
 );
+
+/** The agent option must not stall a status check; bound its read like provider names. */
+const AGENT_LIST_TIMEOUT = "3 seconds";
+
+export const loadOpenCode2Agents = (
+  client: OpenCodeClient,
+  directory: string | undefined,
+): Effect.Effect<ReadonlyArray<OpenCode2AgentListing>, never> =>
+  client.agent.list(locationOf(directory)).pipe(
+    // An empty roster only hides the option until the catalog watch republishes with a fresh read.
+    // Absorb every outcome (failure, timeout, defect): a server that rejects /api/agent must not
+    // fail the snapshot, only drop the option for that pass.
+    Effect.timeout(AGENT_LIST_TIMEOUT),
+    Effect.exit,
+    Effect.map((exit) =>
+      Exit.isSuccess(exit)
+        ? exit.value.data.map((agent) => ({
+            id: agent.id,
+            name: agent.name,
+            mode: agent.mode,
+            hidden: agent.hidden,
+          }))
+        : [],
+    ),
+  );

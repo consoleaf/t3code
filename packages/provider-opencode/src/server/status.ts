@@ -530,6 +530,14 @@ export interface OpenCode2Model extends OpenCodeRelease {
   readonly variants: ReadonlyArray<{ readonly id: string }>;
 }
 
+/** The fields of an OpenCode agent the model-picker agent option needs. */
+export interface OpenCode2AgentListing {
+  readonly id: string;
+  readonly name: string;
+  readonly mode: string;
+  readonly hidden: boolean;
+}
+
 // Sub-provider names distinguish overlapping catalog entries.
 function subProviderLabelFor(input: {
   readonly providerID: string;
@@ -795,6 +803,7 @@ export const withOpenCode2Catalog = (
   snapshot: ServerProvider,
   settings: Pick<OpenCodeSettings, "customModels">,
   catalog: ReadonlyArray<OpenCode2Model>,
+  agents: ReadonlyArray<OpenCode2AgentListing> = [],
 ): ServerProvider =>
   snapshot.version === null || snapshot.status === "error" || snapshot.status === "disabled"
     ? snapshot
@@ -803,7 +812,7 @@ export const withOpenCode2Catalog = (
         status: "ready",
         auth: { ...snapshot.auth, status: "authenticated" },
         message: openCode2ReadyMessage(snapshot.version, catalog.length),
-        models: openCode2ProviderModels(settings, catalog),
+        models: openCode2ProviderModels(settings, catalog, agents),
       };
 
 export interface OpenCode2Workspace {
@@ -906,18 +915,53 @@ const OPENCODE_2_PRESENTATION = {
   supportedRuntimeModes: ["approval-required", "auto-accept-edits", "auto", "full-access"],
 } as const;
 
-function openCode2ModelCapabilities(model: OpenCode2Model): ModelCapabilities {
-  return createModelCapabilities({
-    optionDescriptors: openCodeVariantDescriptors(
-      model.providerID,
-      model.variants.map((variant) => variant.id),
+function inferDefaultOpenCode2Agent(
+  agents: ReadonlyArray<OpenCode2AgentListing>,
+): string | undefined {
+  return agents.find((agent) => agent.id === "build")?.id ?? agents[0]?.id ?? undefined;
+}
+
+function openCode2AgentOptionDescriptor(
+  agents: ReadonlyArray<OpenCode2AgentListing>,
+): ProviderOptionDescriptor | undefined {
+  const primaryAgents = agents.filter(
+    (agent) => !agent.hidden && (agent.mode === "primary" || agent.mode === "all"),
+  );
+  if (primaryAgents.length === 0) return undefined;
+  const defaultAgent = inferDefaultOpenCode2Agent(primaryAgents);
+  return {
+    id: "agent",
+    label: "Agent",
+    type: "select",
+    options: primaryAgents.map((agent) =>
+      defaultAgent === agent.id
+        ? { id: agent.id, label: agent.name, isDefault: true as const }
+        : { id: agent.id, label: agent.name },
     ),
+    ...(defaultAgent ? { currentValue: defaultAgent } : {}),
+  };
+}
+
+function openCode2ModelCapabilities(
+  model: OpenCode2Model,
+  agents: ReadonlyArray<OpenCode2AgentListing> = [],
+): ModelCapabilities {
+  const agentOption = openCode2AgentOptionDescriptor(agents);
+  return createModelCapabilities({
+    optionDescriptors: [
+      ...openCodeVariantDescriptors(
+        model.providerID,
+        model.variants.map((variant) => variant.id),
+      ),
+      ...(agentOption === undefined ? [] : [agentOption]),
+    ],
   });
 }
 
 export function openCode2ProviderModels(
   settings: Pick<OpenCodeSettings, "customModels">,
   catalog: ReadonlyArray<OpenCode2Model>,
+  agents: ReadonlyArray<OpenCode2AgentListing> = [],
 ): ReadonlyArray<ServerProviderModel> {
   return providerModelsFromSettings(
     markOpenCodeLegacy(
@@ -929,7 +973,7 @@ export function openCode2ProviderModels(
             name: model.name,
             ...(subProvider ? { subProvider } : {}),
             isCustom: false,
-            capabilities: openCode2ModelCapabilities(model),
+            capabilities: openCode2ModelCapabilities(model, agents),
           },
           release: model,
         };
@@ -945,6 +989,7 @@ const checkOpenCode2 = Effect.fn("checkOpenCode2")(function* (
   version: string,
   checkedAt: string,
   loadModels: Effect.Effect<ReadonlyArray<OpenCode2Model>, OpenCodeRuntime.OpenCodeRuntimeError>,
+  loadAgents: Effect.Effect<ReadonlyArray<OpenCode2AgentListing>, never>,
 ) {
   const result = yield* Effect.exit(loadModels);
   const probe = (status: "ready" | "warning" | "error", message: string) => ({
@@ -981,11 +1026,12 @@ const checkOpenCode2 = Effect.fn("checkOpenCode2")(function* (
       version,
     });
   }
+  const agents = yield* loadAgents;
   return buildServerProvider({
     presentation: OPENCODE_2_PRESENTATION,
     enabled: true,
     checkedAt,
-    models: openCode2ProviderModels(settings, result.value),
+    models: openCode2ProviderModels(settings, result.value, agents),
     slashCommands: [COMPACT_SLASH_COMMAND],
     probe:
       result.value.length > 0
@@ -1002,6 +1048,7 @@ export const checkOpenCodeProviderStatus = Effect.fn("checkOpenCodeProviderStatu
     ReadonlyArray<OpenCode2Model>,
     OpenCodeRuntime.OpenCodeRuntimeError
   >,
+  loadOpenCode2Agents: Effect.Effect<ReadonlyArray<OpenCode2AgentListing>, never>,
   environment?: NodeJS.ProcessEnv,
   compatibility: ProviderCompatibilityLookup = noCompatibilityPolicy,
 ): Effect.fn.Return<
@@ -1076,7 +1123,13 @@ export const checkOpenCodeProviderStatus = Effect.fn("checkOpenCodeProviderStatu
   }
   const probed = probedExit.value;
   if (probed.generation === "v2") {
-    return yield* checkOpenCode2(openCodeSettings, probed.version, checkedAt, loadOpenCode2Models);
+    return yield* checkOpenCode2(
+      openCodeSettings,
+      probed.version,
+      checkedAt,
+      loadOpenCode2Models,
+      loadOpenCode2Agents,
+    );
   }
   const refuseBroken = Effect.fnUntraced(function* (detected: string) {
     const broken = brokenVersionDetail({
