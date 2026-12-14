@@ -831,7 +831,10 @@ export const OpenCodeDriver: ProviderDriver<
                 // Server models moved: re-list agents so a late roster still reaches the picker.
                 // Agents live only in v2 flows (this watch, the version-gated check) so a 1.x
                 // binary never pays a v2 server connection.
-                agents = yield* openCode2AgentRoster;
+                const roster = yield* openCode2AgentRoster;
+                // An empty read is the fresh-server race (agents land after models), never a
+                // removal to trust: keep the last roster until a non-empty one replaces it.
+                if (roster.length > 0) agents = roster;
                 return advisoryReady ? publish : Effect.void;
               }),
             ),

@@ -865,6 +865,35 @@ it.effect("publishes the catalog OpenCode lists after its startup snapshot had s
   }),
 );
 
+it.effect("republishes an unchanged catalog when the server's agents update", () =>
+  Effect.gen(function* () {
+    const live = [model("live-only")];
+    const read = Effect.succeed(live);
+    const events = yield* Queue.unbounded<{ readonly type: string }>();
+    const watch = yield* makeOpenCode2CatalogWatch();
+    const seen: Array<ReadonlyArray<OpenCode2Model> | undefined> = [];
+    yield* Stream.runForEach(watch.changes, (catalog) =>
+      Effect.sync(() => {
+        seen.push(catalog);
+      }),
+    ).pipe(Effect.forkScoped);
+    yield* watch.follow("server", Effect.succeed(Stream.fromQueue(events)), read);
+    yield* TestClock.adjust("1 second");
+    // The subscription replays the current (undefined) value, then the settled catalog lands.
+    NodeAssert.deepEqual(seen, [undefined, live]);
+
+    // Agents land after models on a fresh server; the unchanged catalog must still republish.
+    yield* Queue.offer(events, { type: "agent.updated" });
+    yield* TestClock.adjust("1 second");
+    NodeAssert.deepEqual(seen, [undefined, live, live]);
+
+    // Unrelated events still publish nothing.
+    yield* Queue.offer(events, { type: "session.updated" });
+    yield* TestClock.adjust("1 second");
+    NodeAssert.deepEqual(seen, [undefined, live, live]);
+  }),
+);
+
 it.effect("keeps the last listed catalog once its server has stopped", () =>
   Effect.gen(function* () {
     const live = [model("live-only")];

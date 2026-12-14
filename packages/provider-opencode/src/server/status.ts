@@ -691,11 +691,13 @@ export const makeOpenCode2CatalogWatch = Effect.fn(
       ReadonlyArray<OpenCode2Model>,
       OpenCodeRuntime.OpenCodeRuntimeError
     > = watched.read,
+    force = false,
   ) =>
     read.pipe(
       Effect.flatMap((catalog) => {
         const fingerprint = catalog.length > 0 ? catalogFingerprint(catalog) : undefined;
-        if (fingerprint === undefined || fingerprint === watched.previous) return Effect.void;
+        if (fingerprint === undefined) return Effect.void;
+        if (!force && fingerprint === watched.previous) return Effect.void;
         watched.previous = fingerprint;
         return changed(catalog);
       }),
@@ -742,20 +744,28 @@ export const makeOpenCode2CatalogWatch = Effect.fn(
         }
         const requested = Queue.offer(reads, undefined).pipe(Effect.asVoid);
         if (!started) return requested;
-        const rereadAll = Effect.suspend(() =>
-          Effect.forEach(
-            [
-              ...(watching.machine
-                ? [reread(watching.machine, (catalog) => SubscriptionRef.set(latest, catalog))]
-                : []),
-              ...Array.from(watching.directories, ([cwd, watched]) =>
-                reread(watched, () => Queue.offer(rescans, cwd)),
-              ),
-            ],
-            (effect) => effect,
-            { concurrency: 4, discard: true },
-          ),
-        );
+        const rereadAll = (force = false) =>
+          Effect.suspend(() =>
+            Effect.forEach(
+              [
+                ...(watching.machine
+                  ? [
+                      reread(
+                        watching.machine,
+                        (catalog) => SubscriptionRef.set(latest, catalog),
+                        undefined,
+                        force,
+                      ),
+                    ]
+                  : []),
+                ...Array.from(watching.directories, ([cwd, watched]) =>
+                  reread(watched, () => Queue.offer(rescans, cwd), undefined, force),
+                ),
+              ],
+              (effect) => effect,
+              { concurrency: 4, discard: true },
+            ),
+          );
         // A new server lists its startup snapshot first; nothing else reads it unless a check did.
         const settleMachine = Effect.suspend(() => {
           const machine = watching.machine;
@@ -769,15 +779,28 @@ export const makeOpenCode2CatalogWatch = Effect.fn(
                 ),
               );
         });
+        // Agents materialize after models on a fresh server; agent.updated says when they land.
+        let agentTouched = false;
         const watch = subscribe.pipe(
           Effect.tap(() => settleMachine),
           Effect.flatMap((events) =>
             events.pipe(
-              Stream.filter((event) => event.type === "model.updated"),
+              Stream.tap((event) =>
+                Effect.sync(() => {
+                  agentTouched = agentTouched || event.type === "agent.updated";
+                }),
+              ),
+              Stream.filter(
+                (event) => event.type === "model.updated" || event.type === "agent.updated",
+              ),
               Stream.merge(Stream.fromQueue(reads), { haltStrategy: "left" }),
               // OpenCode announces one change as a burst of events.
               Stream.debounce("250 millis"),
-              Stream.runForEach(() => rereadAll),
+              Stream.runForEach(() => {
+                const force = agentTouched;
+                agentTouched = false;
+                return rereadAll(force);
+              }),
               Effect.ignore,
             ),
           ),
