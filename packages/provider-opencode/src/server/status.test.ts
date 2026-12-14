@@ -15,7 +15,7 @@ import * as TestClock from "effect/testing/TestClock";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import { beforeEach } from "vite-plus/test";
-import { settingsSecretLiteral } from "@t3tools/contracts";
+import { settingsSecretLiteral, type ServerProviderUsageLimits } from "@t3tools/contracts";
 
 import { OpenCodeSettings } from "../settings.ts";
 import type { ProviderCompatibilityLookup } from "@t3tools/provider-core/server/compatibility";
@@ -30,7 +30,12 @@ import {
   type OpenCode2AgentListing,
   type OpenCode2Model,
 } from "./status.ts";
-import { mergeUsageLimits, readOpenCodeGoUsageLimits, readZaiUsageLimits } from "./usageLimits.ts";
+import {
+  mergeUsageLimits,
+  readKimiUsageLimits,
+  readOpenCodeGoUsageLimits,
+  readZaiUsageLimits,
+} from "./usageLimits.ts";
 import { probeOpenCodeRuntime } from "./versionProbe.ts";
 import {
   OPENCODE_1_RESPONSES,
@@ -367,6 +372,315 @@ it.effect("merges OpenCode Go and Z.ai usage limits when both are configured", (
       merged.windows.map((window) => window.id),
       ["go_rolling", "zai_rolling"],
     );
+    const kimiLimits = {
+      checkedAt: "2026-10-07T12:00:02.000Z",
+      credentialFingerprint: "kimi-fp",
+      windows: [{ id: "kimi_300", kind: "session" as const, label: "Kimi · 5h", usedPercent: 5 }],
+    };
+    const all = mergeUsageLimits(goLimits, zaiLimits, kimiLimits);
+    NodeAssert.equal(all.credentialFingerprint, "go-fp+zai-fp+kimi-fp");
+    NodeAssert.equal(all.checkedAt, "2026-10-07T12:00:02.000Z");
+    const unsupported = {
+      checkedAt: all.checkedAt,
+      windows: [],
+      unavailable: { reason: "unsupported" as const },
+    };
+    const failed = { ...unsupported, unavailable: { reason: "probeFailed" as const } };
+    // A failed read shows only when no other read has windows.
+    NodeAssert.equal(
+      mergeUsageLimits(unsupported, failed, unsupported).unavailable?.reason,
+      "probeFailed",
+    );
+    NodeAssert.equal(mergeUsageLimits(kimiLimits, failed).unavailable, undefined);
+  }),
+);
+
+// The shape Kimi's /coding/v1/usages answered with on 2026-12-14: numbers as strings, each
+// limit's length kept apart from its spending.
+const KIMI_LIMITS = {
+  limits: [
+    {
+      window: { duration: 300, timeUnit: "TIME_UNIT_MINUTE" },
+      detail: { limit: "100", remaining: "40", resetTime: "2026-12-15T00:25:54.703545Z" },
+    },
+    {
+      window: { duration: 10080, timeUnit: "TIME_UNIT_MINUTE" },
+      detail: { limit: "1000", used: "250", remaining: "750" },
+    },
+    { window: { duration: 1, timeUnit: "TIME_UNIT_DAY" }, detail: { limit: "0", remaining: "0" } },
+    {
+      window: { duration: 2, timeUnit: "TIME_UNIT_FORTNIGHT" },
+      detail: { limit: "1", remaining: "1" },
+    },
+  ],
+};
+
+const KIMI_PROVIDERS = ["kimi-for-coding", "kimi-code", "kimi"];
+
+/** Reads Kimi limits for a key that auth.json holds under OpenCode's built-in Kimi id. */
+const readKimi = (response: unknown) =>
+  readKimiUsageLimits({
+    enabled: true,
+    serverUrl: "",
+    environment: { XDG_DATA_HOME: "/instance/data" },
+  }).pipe(
+    Effect.provideService(
+      FileSystem.FileSystem,
+      FileSystem.makeNoop({
+        readFileString: (path) => {
+          NodeAssert.equal(path, "/instance/data/opencode/auth.json");
+          return Effect.succeed(
+            JSON.stringify({ "kimi-for-coding": { type: "api", key: "kimi-key" } }),
+          );
+        },
+      }),
+    ),
+    Effect.provideService(
+      HttpClient.HttpClient,
+      HttpClient.make((request) => {
+        NodeAssert.equal(request.url, "https://api.kimi.com/coding/v1/usages");
+        NodeAssert.equal(request.headers.authorization, "Bearer kimi-key");
+        return Effect.succeed(HttpClientResponse.fromWeb(request, Response.json(response)));
+      }),
+    ),
+    Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+  );
+
+const describeKimiWindows = (limits: ServerProviderUsageLimits) =>
+  limits.windows.map(
+    ({ id, kind, label, usedPercent, windowDurationMins, resetsAt, providerIds }) => ({
+      id,
+      kind,
+      label,
+      usedPercent,
+      windowDurationMins,
+      resetsAt,
+      providerIds,
+    }),
+  );
+
+it.effect("reads Kimi limits with a Bearer key and names each window after its own length", () =>
+  Effect.gen(function* () {
+    const limits = yield* readKimi(KIMI_LIMITS);
+    NodeAssert.equal(limits.unavailable, undefined);
+    NodeAssert.equal(typeof limits.credentialFingerprint, "string");
+    NodeAssert.deepEqual(describeKimiWindows(limits), [
+      {
+        id: "kimi_300",
+        kind: "session",
+        label: "Kimi · 5h",
+        usedPercent: 60,
+        windowDurationMins: 300,
+        resetsAt: "2026-12-15T00:25:54.703Z",
+        providerIds: KIMI_PROVIDERS,
+      },
+      {
+        id: "kimi_10080",
+        kind: "weekly",
+        label: "Kimi · Weekly",
+        usedPercent: 25,
+        windowDurationMins: 10080,
+        resetsAt: undefined,
+        providerIds: KIMI_PROVIDERS,
+      },
+      // A limit of zero is spent in full; a window of unknown length is dropped.
+      {
+        id: "kimi_1440",
+        kind: "other",
+        label: "Kimi · 1d",
+        usedPercent: 100,
+        windowDurationMins: 1440,
+        resetsAt: undefined,
+        providerIds: KIMI_PROVIDERS,
+      },
+    ]);
+  }),
+);
+
+it.effect("reads Kimi's ratio pools and measures the monthly pool as a calendar month", () =>
+  Effect.gen(function* () {
+    const limits = yield* readKimi({
+      limits: KIMI_LIMITS.limits.slice(0, 3),
+      usages: {
+        limit_5h: { used_ratio: 0.25 },
+        limit_month_total: { used_ratio: 0.72, reset_time: "2027-01-15T00:00:00Z" },
+        limit_unrelated: { used_ratio: "not a number" },
+      },
+    });
+    NodeAssert.equal(limits.unavailable, undefined);
+    NodeAssert.deepEqual(describeKimiWindows(limits), [
+      // The plan's own meter sets the percentage; the counted limit still supplies the reset.
+      {
+        id: "kimi_300",
+        kind: "session",
+        label: "Kimi · 5h",
+        usedPercent: 25,
+        windowDurationMins: 300,
+        resetsAt: "2026-12-15T00:25:54.703Z",
+        providerIds: KIMI_PROVIDERS,
+      },
+      {
+        id: "kimi_10080",
+        kind: "weekly",
+        label: "Kimi · Weekly",
+        usedPercent: 25,
+        windowDurationMins: 10080,
+        resetsAt: undefined,
+        providerIds: KIMI_PROVIDERS,
+      },
+      {
+        id: "kimi_monthly",
+        kind: "monthly",
+        label: "Kimi · Monthly",
+        usedPercent: 72,
+        windowDurationMins: 44_640,
+        resetsAt: "2027-01-15T00:00:00.000Z",
+        providerIds: KIMI_PROVIDERS,
+      },
+      {
+        id: "kimi_1440",
+        kind: "other",
+        label: "Kimi · 1d",
+        usedPercent: 100,
+        windowDurationMins: 1440,
+        resetsAt: undefined,
+        providerIds: KIMI_PROVIDERS,
+      },
+    ]);
+  }),
+);
+
+it.effect("reads the monthly total that older Kimi plans report beside their limits", () =>
+  Effect.gen(function* () {
+    const limits = yield* readKimi({
+      usage: {
+        limit: "2048",
+        used: "214",
+        remaining: "1834",
+        resetTime: "2027-01-09T15:23:13.716839Z",
+      },
+      limits: [
+        {
+          window: { duration: 300, timeUnit: "TIME_UNIT_MINUTE" },
+          detail: {
+            limit: "200",
+            used: "139",
+            remaining: "61",
+            resetTime: "2026-01-06T13:33:02.717479433Z",
+          },
+        },
+      ],
+    });
+    NodeAssert.equal(limits.unavailable, undefined);
+    NodeAssert.deepEqual(describeKimiWindows(limits), [
+      {
+        id: "kimi_300",
+        kind: "session",
+        label: "Kimi · 5h",
+        usedPercent: 69.5,
+        windowDurationMins: 300,
+        resetsAt: "2026-01-06T13:33:02.717Z",
+        providerIds: KIMI_PROVIDERS,
+      },
+      {
+        id: "kimi_monthly",
+        kind: "monthly",
+        label: "Kimi · Monthly",
+        usedPercent: (214 / 2048) * 100,
+        windowDurationMins: 44_640,
+        resetsAt: "2027-01-09T15:23:13.716Z",
+        providerIds: KIMI_PROVIDERS,
+      },
+    ]);
+  }),
+);
+
+it.effect("reports Kimi as unsupported when its answer says the plan has ended", () =>
+  Effect.gen(function* () {
+    const limits = yield* readKimi({});
+    NodeAssert.equal(limits.unavailable?.reason, "unsupported");
+  }),
+);
+
+it.effect(
+  "finds a Kimi key stored under a custom integration id and scopes its windows to it",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const dataHome = yield* fs.makeTempDirectoryScoped();
+      yield* fs.makeDirectory(`${dataHome}/opencode`);
+      const database = yield* Effect.acquireRelease(
+        Effect.sync(() => new NodeSqlite.DatabaseSync(`${dataHome}/opencode/opencode.db`)),
+        (database) => Effect.sync(() => database.close()),
+      );
+      database.exec(
+        "CREATE TABLE credential (id text PRIMARY KEY, integration_id text, value text, active integer, time_created integer, time_updated integer)",
+      );
+      const insert = database.prepare("INSERT INTO credential VALUES (?, ?, ?, ?, ?, ?)");
+      insert.run(
+        "cred_kimi",
+        "kimi-code-plan-global",
+        JSON.stringify({ type: "key", key: "stored-kimi-key" }),
+        1,
+        1,
+        1,
+      );
+      insert.run(
+        "cred_unrelated",
+        "moonshotai",
+        JSON.stringify({ type: "key", key: "unrelated-key" }),
+        1,
+        1,
+        1,
+      );
+      const authorizations: string[] = [];
+      const limits = yield* readKimiUsageLimits({
+        enabled: true,
+        serverUrl: "",
+        environment: { XDG_DATA_HOME: dataHome },
+      }).pipe(
+        Effect.provideService(
+          HttpClient.HttpClient,
+          HttpClient.make((request) => {
+            authorizations.push(request.headers.authorization ?? "");
+            return Effect.succeed(
+              HttpClientResponse.fromWeb(
+                request,
+                Response.json({ limits: KIMI_LIMITS.limits.slice(0, 1) }),
+              ),
+            );
+          }),
+        ),
+      );
+      NodeAssert.deepEqual(authorizations, ["Bearer stored-kimi-key"]);
+      NodeAssert.equal(limits.unavailable, undefined);
+      NodeAssert.deepEqual(limits.windows[0]?.providerIds, [
+        "kimi-for-coding",
+        "kimi-code",
+        "kimi",
+        "kimi-code-plan-global",
+      ]);
+    }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
+it.effect("reports Kimi as unsupported without a request when no key is stored", () =>
+  Effect.gen(function* () {
+    const limits = yield* readKimiUsageLimits({
+      enabled: true,
+      serverUrl: "",
+      environment: { XDG_DATA_HOME: "/instance/data" },
+    }).pipe(
+      Effect.provideService(
+        FileSystem.FileSystem,
+        FileSystem.makeNoop({ readFileString: () => Effect.succeed("{}") }),
+      ),
+      Effect.provideService(
+        HttpClient.HttpClient,
+        HttpClient.make(() => Effect.die("no key is stored, so nothing may be requested")),
+      ),
+      Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+    );
+    NodeAssert.equal(limits.unavailable?.reason, "unsupported");
   }),
 );
 

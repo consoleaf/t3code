@@ -39,7 +39,12 @@ import type { ProviderTextGeneration } from "@t3tools/provider-core/server/textG
 import { ProviderDriverError } from "@t3tools/provider-core/server/errors";
 import { openCodeUsageReader, type OpenCodeUsageReaderEnv } from "./usage.ts";
 import { withUsageAccess } from "@t3tools/provider-core/server/usageLimits";
-import { mergeUsageLimits, readOpenCodeGoUsageLimits, readZaiUsageLimits } from "./usageLimits.ts";
+import {
+  mergeUsageLimits,
+  readKimiUsageLimits,
+  readOpenCodeGoUsageLimits,
+  readZaiUsageLimits,
+} from "./usageLimits.ts";
 import {
   loadOpenCode2Agents,
   loadOpenCode2Catalog,
@@ -597,18 +602,24 @@ export const OpenCodeDriver: ProviderDriver<
       Effect.provideService(HttpClient.HttpClient, httpClient),
       Effect.provideService(Digest.Digest, digest),
     );
-    const zaiUsageLimits = withUsageAccess(
-      usageAccess,
-      readZaiUsageLimits({
-        enabled: effectiveConfig.enabled,
-        serverUrl: effectiveConfig.serverUrl,
-        environment: processEnv,
-      }),
-    ).pipe(
-      Effect.provideService(FileSystem.FileSystem, fileSystem),
-      Effect.provideService(Path.Path, pathService),
-      Effect.provideService(HttpClient.HttpClient, httpClient),
-      Effect.provideService(Digest.Digest, digest),
+    // Coding plans bill apart from Go and Console; each is read with the host's own key.
+    const planUsageLimits = Effect.forEach(
+      [readZaiUsageLimits, readKimiUsageLimits],
+      (read) =>
+        withUsageAccess(
+          usageAccess,
+          read({
+            enabled: effectiveConfig.enabled,
+            serverUrl: effectiveConfig.serverUrl,
+            environment: processEnv,
+          }),
+        ).pipe(
+          Effect.provideService(FileSystem.FileSystem, fileSystem),
+          Effect.provideService(Path.Path, pathService),
+          Effect.provideService(HttpClient.HttpClient, httpClient),
+          Effect.provideService(Digest.Digest, digest),
+        ),
+      { concurrency: "unbounded" },
     );
     let unsupportedUsageVersion: string | undefined;
     const checkOpenCodeUsageLimits = Effect.gen(function* () {
@@ -638,10 +649,10 @@ export const OpenCodeDriver: ProviderDriver<
         })),
       ),
     );
-    const checkUsageLimits = Effect.all([checkOpenCodeUsageLimits, zaiUsageLimits], {
+    const checkUsageLimits = Effect.all([checkOpenCodeUsageLimits, planUsageLimits], {
       concurrency: "unbounded",
     }).pipe(
-      Effect.map(([openCodeLimits, zaiLimits]) => mergeUsageLimits(openCodeLimits, zaiLimits)),
+      Effect.map(([openCodeLimits, planLimits]) => mergeUsageLimits(openCodeLimits, ...planLimits)),
     );
     const checkProvider = Effect.all(
       {

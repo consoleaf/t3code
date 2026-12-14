@@ -10,6 +10,7 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as Hex from "effect/encoding/Hex";
 import * as HttpClient from "effect/http/HttpClient";
+import type * as HttpClientError from "effect/http/HttpClientError";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
 
@@ -21,11 +22,8 @@ import {
 } from "@t3tools/provider-core/server/usageLimits";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 
-const AuthFile = Schema.Struct({
-  "opencode-go": Schema.optionalKey(Schema.Unknown),
-  "zai-coding-plan": Schema.optionalKey(Schema.Unknown),
-  zai: Schema.optionalKey(Schema.Unknown),
-});
+// OpenCode's auth.json maps an integration to its login.
+const AuthFile = Schema.Record(Schema.String, Schema.Unknown);
 const ApiAuth = Schema.Struct({ type: Schema.Literal("api"), key: Schema.String });
 const decodeAuthFile = Schema.decodeEffect(Schema.fromJsonString(AuthFile));
 const decodeApiAuth = Schema.decodeUnknownOption(ApiAuth);
@@ -76,9 +74,15 @@ class OpenCodeCredentialReadError extends Schema.TaggedError<OpenCodeCredentialR
   }
 }
 
-const readStoredApiKey = (
+interface StoredApiKey {
+  readonly integrationId: string;
+  readonly key: string;
+}
+
+// Yields each requested integration's newest active row.
+const readStoredApiKeys = (
   databasePath: string,
-  integrationId: "opencode" | "opencode-go" | "zai-coding-plan" | "zai",
+  integrations: { readonly ids: readonly string[]; readonly prefix?: string },
   options?: { readonly requireConsoleServer?: boolean },
 ) =>
   Effect.try({
@@ -86,34 +90,45 @@ const readStoredApiKey = (
       const database = new NodeSqlite.DatabaseSync(databasePath, { readOnly: true });
       try {
         database.exec("PRAGMA busy_timeout = 100");
-        const row = database
+        const rows = database
           .prepare(
-            `SELECT value FROM credential
-             WHERE integration_id = ? AND active IS NOT 0
-             ORDER BY active DESC, time_created DESC, id DESC LIMIT 1`,
+            `SELECT integration_id, value FROM credential
+             WHERE active IS NOT 0 AND (${[
+               ...integrations.ids.map(() => "integration_id = ?"),
+               ...(integrations.prefix ? ["integration_id LIKE ?"] : []),
+             ].join(" OR ")})
+             ORDER BY active DESC, time_created DESC, id DESC`,
           )
-          .get(integrationId);
-        const stored =
-          typeof row?.value === "string"
-            ? Option.getOrUndefined(decodeStoredKey(row.value))
-            : undefined;
-        if (options?.requireConsoleServer) {
+          .all(...integrations.ids, ...(integrations.prefix ? [`${integrations.prefix}%`] : []));
+        const keyOf = (integrationId: string): string | undefined => {
+          const value = rows.find((row) => row.integration_id === integrationId)?.value;
+          const stored =
+            typeof value === "string" ? Option.getOrUndefined(decodeStoredKey(value)) : undefined;
           const server = stored?.metadata?.server;
-          if (typeof server === "string") {
+          if (options?.requireConsoleServer && typeof server === "string") {
             const url = new URL(server);
             if (
               `${url.origin}${url.pathname.replace(/\/+$/, "")}` !== "https://opencode.ai/console"
             )
               return undefined;
           }
+          return stored?.key.trim() || undefined;
+        };
+        const matched = [...new Set(rows.map((row) => row.integration_id))].filter(
+          (id): id is string => typeof id === "string" && !integrations.ids.includes(id),
+        );
+        const found: StoredApiKey[] = [];
+        for (const integrationId of [...integrations.ids, ...matched]) {
+          const key = keyOf(integrationId);
+          if (key) found.push({ integrationId, key });
         }
-        return stored?.key.trim();
+        return found;
       } finally {
         database.close();
       }
     },
     catch: (cause) => new OpenCodeCredentialReadError({ databasePath, cause }),
-  }).pipe(Effect.orElseSucceed(() => undefined));
+  }).pipe(Effect.orElseSucceed(() => [] as const));
 
 const readAuthContext = Effect.fn("readOpenCodeAuthContext")(function* (env: NodeJS.ProcessEnv) {
   const fs = yield* FileSystem.FileSystem;
@@ -156,11 +171,12 @@ export const readOpenCodeGoUsageLimits = Effect.fn("readOpenCodeGoUsageLimits")(
     // Console supplies Go credentials in OpenCode 2. Inline auth explicitly
     // overrides local credentials, including the Console connection.
     const storedKeys = canReadDatabase
-      ? [
-          yield* readStoredApiKey(databasePath, "opencode", { requireConsoleServer: true }),
+      ? (yield* readStoredApiKeys(
+          databasePath,
           // OpenCode 2 imports auth.json once, so a replaced Go key only exists here.
-          yield* readStoredApiKey(databasePath, "opencode-go", { requireConsoleServer: true }),
-        ]
+          { ids: ["opencode", "opencode-go"] },
+          { requireConsoleServer: true },
+        )).map((stored) => stored.key)
       : [];
     const keys = [...new Set([...storedKeys, goKey].filter((key): key is string => Boolean(key)))];
     let apiKey = keys[0];
@@ -231,183 +247,387 @@ export const readOpenCodeGoUsageLimits = Effect.fn("readOpenCodeGoUsageLimits")(
   );
 });
 
+interface UsageLimitsInput {
+  readonly enabled: boolean;
+  readonly serverUrl: string;
+  readonly environment: NodeJS.ProcessEnv;
+}
+
+/** Windows on success; "rejected" moves on to the next key, "invalid" is the account's own answer. */
+type UsageRead = readonly ServerProviderUsageWindow[] | "rejected" | "invalid";
+
+interface UsagePlan {
+  readonly name: string;
+  readonly integrations: { readonly ids: readonly string[]; readonly prefix?: string };
+  /** auth.json entries and environment variables, tried after the stored keys in this order. */
+  readonly authKeys: readonly string[];
+  readonly envKeys: readonly string[];
+  /** Providers the plan covers when nothing ties its key to one. */
+  readonly providerIds: readonly string[];
+  readonly read: (
+    key: string,
+    client: HttpClient.HttpClient,
+  ) => Effect.Effect<UsageRead, HttpClientError.HttpClientError | Schema.SchemaError>;
+}
+
+interface PlanKey {
+  readonly key: string;
+  /** Integrations holding this key; they name the providers whose models spend its quota. */
+  readonly integrationIds: readonly string[];
+}
+
+const readAccepted = <A>(
+  client: HttpClient.HttpClient,
+  request: HttpClientRequest.HttpClientRequest,
+  Body: Schema.Codec<A, unknown>,
+  toRead: (body: A) => UsageRead,
+): Effect.Effect<UsageRead, HttpClientError.HttpClientError | Schema.SchemaError> =>
+  client
+    .execute(request)
+    .pipe(
+      Effect.flatMap((response) =>
+        response.status === 401 || response.status === 403
+          ? Effect.succeed<UsageRead>("rejected")
+          : HttpClientResponse.filterStatusOk(response).pipe(
+              Effect.flatMap(HttpClientResponse.schemaBodyJson(Body)),
+              Effect.map(toRead),
+            ),
+      ),
+    );
+
 const formatZaiResetTime = (ms: number | null | undefined): string | undefined => {
   if (ms === null || ms === undefined || !Number.isFinite(ms) || ms <= 0) return undefined;
   return DateTime.formatIso(DateTime.makeUnsafe(Math.round(ms)));
 };
 
-const isZaiApiError = (body: typeof ZaiUsageResponse.Type): boolean =>
-  body.success === false || (body.code !== undefined && body.code >= 400);
+const zaiPlan: UsagePlan = {
+  name: "Z.ai",
+  integrations: { ids: ["zai-coding-plan", "zai"] },
+  authKeys: ["zai-coding-plan", "zai"],
+  envKeys: ["ZAI_CODING_PLAN_API_KEY", "ZAI_API_KEY"],
+  providerIds: ["zai-coding-plan", "zai"],
+  read: (key, client) =>
+    // Z.ai's monitor endpoint expects the raw API key in Authorization without a Bearer prefix.
+    readAccepted(
+      client,
+      HttpClientRequest.get("https://api.z.ai/api/monitor/usage/quota/limit").pipe(
+        HttpClientRequest.setHeader("Authorization", key),
+        HttpClientRequest.setHeader("Content-Type", "application/json"),
+      ),
+      ZaiUsageResponse,
+      (body) => {
+        // Z.ai reports refusals, such as an unknown key, inside a successful response.
+        if (body.success === false || (body.code !== undefined && body.code >= 400))
+          return "invalid";
+        const limits = body.data?.limits ?? body.limits;
+        if (!limits) return "invalid";
+        const windows: ServerProviderUsageWindow[] = [];
+        for (const limit of limits) {
+          const resetsAt = formatZaiResetTime(limit.nextResetTime);
+          const isQuotaWindow = limit.type === "TOKENS_LIMIT" || limit.type === "CREDIT_LIMIT";
+          const spent = {
+            usedPercent: clampPercent(limit.percentage),
+            ...(resetsAt ? { resetsAt } : {}),
+          };
+          if (isQuotaWindow && limit.unit === 3) {
+            windows.push({
+              id: "zai_rolling",
+              kind: "session",
+              label: "Z.ai · 5h",
+              windowDurationMins: 5 * 60,
+              ...spent,
+            });
+          } else if (isQuotaWindow && limit.unit === 6) {
+            windows.push({
+              id: "zai_weekly",
+              kind: "weekly",
+              label: "Z.ai · Weekly",
+              windowDurationMins: 7 * 24 * 60,
+              ...spent,
+            });
+          } else if (limit.type === "TIME_LIMIT") {
+            // Tools spend this allowance, so it never blocks a model.
+            windows.push({
+              id: "zai_mcp",
+              kind: "other",
+              label: "Z.ai · MCP",
+              modelIds: [],
+              ...spent,
+            });
+          }
+        }
+        return windows;
+      },
+    ),
+};
+
+const DAY_MINS = 24 * 60;
+const KIMI_UNIT_MINS: Record<string, number> = {
+  TIME_UNIT_SECOND: 1 / 60,
+  TIME_UNIT_MINUTE: 1,
+  TIME_UNIT_HOUR: 60,
+  TIME_UNIT_DAY: DAY_MINS,
+};
+
+const kimiWindow = (mins: number): Pick<ServerProviderUsageWindow, "kind" | "label"> => {
+  if (mins === 5 * 60) return { kind: "session", label: "Kimi · 5h" };
+  if (mins === 7 * DAY_MINS) return { kind: "weekly", label: "Kimi · Weekly" };
+  if (mins >= 28 * DAY_MINS && mins <= 31 * DAY_MINS)
+    return { kind: "monthly", label: "Kimi · Monthly" };
+  if (mins < DAY_MINS)
+    return { kind: "other", label: `Kimi · ${mins % 60 === 0 ? `${mins / 60}h` : `${mins}m`}` };
+  return {
+    kind: "other",
+    label: `Kimi · ${mins % DAY_MINS === 0 ? `${mins / DAY_MINS}d` : `${mins}m`}`,
+  };
+};
+
+// Kimi sends numbers as strings, and keeps a limit's length apart from its spending.
+const Numeric = Schema.Union([Schema.Finite, Schema.NumberFromString]);
+const KimiWindow = Schema.Struct({
+  duration: Numeric,
+  timeUnit: Schema.optionalKey(Schema.NullOr(Schema.String)),
+});
+const KimiDetail = Schema.Struct({
+  limit: Numeric,
+  used: Schema.optionalKey(Numeric),
+  remaining: Numeric,
+  resetTime: Schema.optionalKey(Schema.NullOr(Schema.String)),
+});
+const KimiLimit = Schema.Struct({ window: KimiWindow, detail: KimiDetail });
+// A ratio pool is the share of a window already spent. Plans name their pools, as in limit_5h.
+const KimiPool = Schema.Struct({
+  used_ratio: Numeric,
+  reset_time: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  resetTime: Schema.optionalKey(Schema.NullOr(Schema.String)),
+});
+const decodeKimiPool = Schema.decodeUnknownOption(KimiPool);
+const KimiUsageResponse = Schema.Struct({
+  limits: Schema.optionalKey(Schema.NullOr(Schema.Array(KimiLimit))),
+  usages: Schema.optionalKey(Schema.NullOr(Schema.Record(Schema.String, Schema.Unknown))),
+  // Older plans report their monthly total apart from the limits.
+  usage: Schema.optionalKey(Schema.NullOr(KimiDetail)),
+});
+
+type ResetTime = Option.Option<DateTime.Utc>;
+
+const kimiReset = (time: string | null | undefined): ResetTime =>
+  time ? DateTime.make(time) : Option.none<DateTime.Utc>();
+
+const kimiResetsAt = (at: ResetTime): Pick<ServerProviderUsageWindow, "resetsAt"> =>
+  Option.match(at, {
+    onNone: () => ({}),
+    onSome: (value) => ({ resetsAt: DateTime.formatIso(value) }),
+  });
+
+/** Minutes in a limit's window. A month has no fixed length, so it is measured back from its reset. */
+const kimiMinutes = (window: typeof KimiWindow.Type, resetsAt: ResetTime): number | undefined => {
+  const unit = window.timeUnit ?? "TIME_UNIT_MINUTE";
+  if (unit.includes("MONTH")) {
+    return Option.isSome(resetsAt) ? calendarMonthDurationMins(resetsAt.value) : undefined;
+  }
+  const mins = Math.round(window.duration * (KIMI_UNIT_MINS[unit] ?? Number.NaN));
+  return mins > 0 ? mins : undefined;
+};
+
+const kimiSpent = (detail: typeof KimiDetail.Type): number => {
+  const used = detail.used ?? detail.limit - detail.remaining;
+  // A limit of zero is spent in full.
+  return detail.limit > 0 ? clampPercent((used / detail.limit) * 100) : 100;
+};
+
+const kimiPlan: UsagePlan = {
+  name: "Kimi",
+  // OpenCode's built-in id is kimi-for-coding; coding plans are usually added under their own id.
+  integrations: { ids: ["kimi-for-coding", "kimi-code", "kimi"], prefix: "kimi" },
+  authKeys: ["kimi-for-coding", "kimi-code", "kimi"],
+  envKeys: ["KIMI_API_KEY", "KIMI_CODE_API_KEY"],
+  providerIds: ["kimi-for-coding", "kimi-code", "kimi"],
+  read: (key, client) =>
+    readAccepted(
+      client,
+      HttpClientRequest.get("https://api.kimi.com/coding/v1/usages").pipe(
+        HttpClientRequest.bearerToken(key),
+      ),
+      KimiUsageResponse,
+      (body) => {
+        // Sources describing the same length overwrite each other. A later one keeps a reset
+        // time only it was told, because the ratio pools often omit it.
+        const windows = new Map<number, ServerProviderUsageWindow>();
+        const put = (mins: number, next: ServerProviderUsageWindow) => {
+          const resetsAt = windows.get(mins)?.resetsAt;
+          windows.set(mins, resetsAt && next.resetsAt === undefined ? { ...next, resetsAt } : next);
+        };
+        for (const { window, detail } of body.limits ?? []) {
+          const resetsAt = kimiReset(detail.resetTime);
+          const mins = kimiMinutes(window, resetsAt);
+          if (mins === undefined) continue;
+          const kind = kimiWindow(mins);
+          put(mins, {
+            id: kind.kind === "monthly" ? "kimi_monthly" : `kimi_${mins}`,
+            ...kind,
+            windowDurationMins: mins,
+            usedPercent: kimiSpent(detail),
+            ...kimiResetsAt(resetsAt),
+          });
+        }
+        const pool = (name: string) => {
+          const decoded = decodeKimiPool(body.usages?.[name]);
+          return Option.isSome(decoded) ? decoded.value : undefined;
+        };
+        const total = pool("limit_month_total") ?? pool("limit_month_code");
+        const monthly = total
+          ? {
+              usedPercent: clampPercent(total.used_ratio * 100),
+              at: kimiReset(total.reset_time ?? total.resetTime),
+            }
+          : body.usage
+            ? { usedPercent: kimiSpent(body.usage), at: kimiReset(body.usage.resetTime) }
+            : undefined;
+        if (monthly) {
+          const mins = Option.isSome(monthly.at) ? calendarMonthDurationMins(monthly.at.value) : 0;
+          put(mins, {
+            id: "kimi_monthly",
+            kind: "monthly",
+            label: "Kimi · Monthly",
+            ...(mins > 0 ? { windowDurationMins: mins } : {}),
+            usedPercent: monthly.usedPercent,
+            ...kimiResetsAt(monthly.at),
+          });
+        }
+        for (const [name, mins] of [
+          ["limit_5h", 5 * 60],
+          ["limit_7d", 7 * DAY_MINS],
+        ] as const) {
+          const ratio = pool(name);
+          if (!ratio) continue;
+          put(mins, {
+            id: `kimi_${mins}`,
+            ...kimiWindow(mins),
+            windowDurationMins: mins,
+            usedPercent: clampPercent(ratio.used_ratio * 100),
+            ...kimiResetsAt(kimiReset(ratio.reset_time ?? ratio.resetTime)),
+          });
+        }
+        return [...windows.values()];
+      },
+    ),
+};
 
 /** External OpenCode servers own their credentials; never read the host's account for them. */
-export const readZaiUsageLimits = Effect.fn("readZaiUsageLimits")(function* (input: {
-  readonly enabled: boolean;
-  readonly serverUrl: string;
-  readonly environment: NodeJS.ProcessEnv;
-}) {
+const readPlanUsageLimits = Effect.fn("readPlanUsageLimits")(function* (
+  plan: UsagePlan,
+  input: UsageLimitsInput,
+) {
   const checkedAt = DateTime.formatIso(yield* DateTime.now);
-  const unsupported = makeUnavailableUsageLimits({ checkedAt, reason: "unsupported" });
-  if (!input.enabled || input.serverUrl.trim()) return unsupported;
+  const unavailable = (reason: "unsupported" | "probeFailed"): ServerProviderUsageLimits =>
+    reason === "unsupported"
+      ? makeUnavailableUsageLimits({ checkedAt, reason })
+      : makeUnavailableUsageLimits({
+          checkedAt,
+          reason,
+          message: `${plan.name} could not read usage.`,
+        });
+  if (!input.enabled || input.serverUrl.trim()) return unavailable("unsupported");
 
   return yield* Effect.gen(function* () {
-    const env = input.environment;
-    const { auth, databasePath, canReadDatabase } = yield* readAuthContext(env);
-    const codingPlanAuth = decodeApiAuth(auth["zai-coding-plan"]);
-    const zaiAuth = decodeApiAuth(auth.zai);
-    const authKeys = [
-      Option.isSome(codingPlanAuth) ? codingPlanAuth.value.key.trim() : undefined,
-      Option.isSome(zaiAuth) ? zaiAuth.value.key.trim() : undefined,
-    ];
-    const envKeys = [env.ZAI_CODING_PLAN_API_KEY?.trim(), env.ZAI_API_KEY?.trim()];
-    const storedKeys = canReadDatabase
-      ? [
-          yield* readStoredApiKey(databasePath, "zai-coding-plan"),
-          yield* readStoredApiKey(databasePath, "zai"),
-        ]
-      : [];
-    const keys = [
-      ...new Set(
-        [...storedKeys, ...authKeys, ...envKeys].filter(
-          (key): key is string => Boolean(key) && key !== "-",
-        ),
-      ),
-    ];
-    let apiKey = keys[0];
-    if (!apiKey) return unsupported;
-
-    const client = yield* HttpClient.HttpClient;
-    // Z.ai's monitor endpoint expects the raw API key in Authorization without a Bearer prefix.
-    const readUsage = (key: string) =>
-      client.execute(
-        HttpClientRequest.get("https://api.z.ai/api/monitor/usage/quota/limit").pipe(
-          HttpClientRequest.setHeader("Authorization", key),
-          HttpClientRequest.setHeader("Content-Type", "application/json"),
-        ),
+    const { auth, databasePath, canReadDatabase } = yield* readAuthContext(input.environment);
+    const keys = new Map<string, PlanKey>();
+    const add = (key: string | undefined, integrationId?: string) => {
+      const trimmed = key?.trim();
+      // OpenCode stores "-" for a key that lives only in the environment.
+      if (!trimmed || trimmed === "-") return;
+      const known = keys.get(trimmed);
+      keys.set(
+        trimmed,
+        known
+          ? {
+              key: trimmed,
+              integrationIds:
+                integrationId && !known.integrationIds.includes(integrationId)
+                  ? [...known.integrationIds, integrationId]
+                  : known.integrationIds,
+            }
+          : { key: trimmed, integrationIds: integrationId ? [integrationId] : [] },
       );
-
-    let body: typeof ZaiUsageResponse.Type | undefined;
-    let lastStatus = 0;
-    for (const candidate of keys) {
-      apiKey = candidate;
-      const response = yield* readUsage(apiKey);
-      lastStatus = response.status;
-      if (response.status === 401 || response.status === 403) continue;
-      const decoded = yield* HttpClientResponse.filterStatusOk(response).pipe(
-        Effect.flatMap(HttpClientResponse.schemaBodyJson(ZaiUsageResponse)),
-      );
-      if (isZaiApiError(decoded)) continue;
-      body = decoded;
-      break;
-    }
-
-    if (!body) {
-      if (lastStatus === 401 || lastStatus === 403) return unsupported;
-      return makeUnavailableUsageLimits({
-        checkedAt,
-        reason: "probeFailed",
-        message: "Z.ai could not read usage.",
-      });
-    }
-
-    const limits = body.data?.limits ?? body.limits;
-    if (!limits) {
-      return makeUnavailableUsageLimits({
-        checkedAt,
-        reason: "probeFailed",
-        message: "Z.ai could not read usage.",
-      });
-    }
-
-    const windows: ServerProviderUsageWindow[] = [];
-    for (const limit of limits) {
-      const resetsAt = formatZaiResetTime(limit.nextResetTime);
-      const isQuotaWindow = limit.type === "TOKENS_LIMIT" || limit.type === "CREDIT_LIMIT";
-      if (isQuotaWindow && limit.unit === 3) {
-        windows.push({
-          id: "zai_rolling",
-          kind: "session",
-          label: "Z.ai · 5h",
-          windowDurationMins: 5 * 60,
-          providerIds: ["zai-coding-plan", "zai"],
-          usedPercent: clampPercent(limit.percentage),
-          ...(resetsAt ? { resetsAt } : {}),
-        });
-      } else if (isQuotaWindow && limit.unit === 6) {
-        windows.push({
-          id: "zai_weekly",
-          kind: "weekly",
-          label: "Z.ai · Weekly",
-          windowDurationMins: 7 * 24 * 60,
-          providerIds: ["zai-coding-plan", "zai"],
-          usedPercent: clampPercent(limit.percentage),
-          ...(resetsAt ? { resetsAt } : {}),
-        });
-      } else if (limit.type === "TIME_LIMIT") {
-        windows.push({
-          id: "zai_mcp",
-          kind: "other",
-          label: "Z.ai · MCP",
-          modelIds: [],
-          usedPercent: clampPercent(limit.percentage),
-          ...(resetsAt ? { resetsAt } : {}),
-        });
+    };
+    if (canReadDatabase) {
+      for (const { integrationId, key } of yield* readStoredApiKeys(
+        databasePath,
+        plan.integrations,
+      )) {
+        add(key, integrationId);
       }
     }
-    if (windows.length === 0) return unsupported;
+    for (const name of plan.authKeys) {
+      const entry = decodeApiAuth(auth[name]);
+      if (Option.isSome(entry)) add(entry.value.key, name);
+    }
+    for (const name of plan.envKeys) add(input.environment[name]);
 
+    const client = yield* HttpClient.HttpClient;
     const digest = yield* Digest.Digest;
-    const credentialFingerprint = yield* digest
-      .digest(Digest.sha256, new TextEncoder().encode(`zai-coding-plan\0${apiKey}`))
-      .pipe(Effect.map(Hex.encode), Effect.orDie);
-    return {
-      ...makeUsageLimits({ checkedAt, windows }),
-      credentialFingerprint,
-    };
+    let invalid = false;
+    for (const { key, integrationIds } of keys.values()) {
+      const read = yield* plan.read(key, client);
+      if (read === "rejected") continue;
+      if (read === "invalid") {
+        invalid = true;
+        continue;
+      }
+      if (read.length === 0) return unavailable("unsupported");
+      const providerIds = [...new Set([...plan.providerIds, ...integrationIds])];
+      // Unkeyed hashes match across environments; random API keys resist offline guessing.
+      const credentialFingerprint = yield* digest
+        .digest(Digest.sha256, new TextEncoder().encode(`${plan.integrations.ids[0]}\0${key}`))
+        .pipe(Effect.map(Hex.encode), Effect.orDie);
+      return {
+        ...makeUsageLimits({
+          checkedAt,
+          // A window that already names its models keeps that narrower scope.
+          windows: read.map((window) =>
+            window.modelIds === undefined ? { ...window, providerIds } : window,
+          ),
+        }),
+        credentialFingerprint,
+      };
+    }
+    return unavailable(invalid ? "probeFailed" : "unsupported");
   }).pipe(
     Effect.timeout("5 seconds"),
-    Effect.orElseSucceed(() =>
-      makeUnavailableUsageLimits({
-        checkedAt,
-        reason: "probeFailed",
-        message: "Z.ai could not read usage.",
-      }),
-    ),
+    Effect.orElseSucceed(() => unavailable("probeFailed")),
   );
 });
 
+export const readZaiUsageLimits = (input: UsageLimitsInput) => readPlanUsageLimits(zaiPlan, input);
+
+export const readKimiUsageLimits = (input: UsageLimitsInput) =>
+  readPlanUsageLimits(kimiPlan, input);
+
+/** Joins reads that each see part of one provider; a failed read shows only when none has windows. */
 export function mergeUsageLimits(
   primary: ServerProviderUsageLimits,
-  secondary: ServerProviderUsageLimits,
+  ...others: readonly ServerProviderUsageLimits[]
 ): ServerProviderUsageLimits {
-  const primaryUsable = primary.unavailable === undefined && primary.windows.length > 0;
-  const secondaryUsable = secondary.unavailable === undefined && secondary.windows.length > 0;
-  const externalUsage = primary.externalUsage ?? secondary.externalUsage;
-
-  if (primaryUsable && secondaryUsable) {
-    const credentialFingerprint =
-      primary.credentialFingerprint && secondary.credentialFingerprint
-        ? `${primary.credentialFingerprint}+${secondary.credentialFingerprint}`
-        : (primary.credentialFingerprint ?? secondary.credentialFingerprint);
-    const checkedAt =
-      Date.parse(secondary.checkedAt) > Date.parse(primary.checkedAt)
-        ? secondary.checkedAt
-        : primary.checkedAt;
-    return {
-      ...makeUsageLimits({
-        checkedAt,
-        windows: [...primary.windows, ...secondary.windows],
-      }),
-      ...(credentialFingerprint ? { credentialFingerprint } : {}),
-      ...(externalUsage ? { externalUsage } : {}),
-    };
+  const limits = [primary, ...others];
+  const externalUsage = limits.find((read) => read.externalUsage)?.externalUsage;
+  const withExternalUsage = (read: ServerProviderUsageLimits): ServerProviderUsageLimits =>
+    externalUsage && !read.externalUsage ? { ...read, externalUsage } : read;
+  const usable = limits.filter((read) => read.unavailable === undefined && read.windows.length > 0);
+  if (usable.length === 0) {
+    const failed = limits.find((read) => read.unavailable?.reason === "probeFailed");
+    return failed ? withExternalUsage(failed) : primary;
   }
-  if (primaryUsable) return primary;
-  if (secondaryUsable) {
-    return externalUsage && !secondary.externalUsage ? { ...secondary, externalUsage } : secondary;
+  const fingerprints = usable.flatMap((read) =>
+    read.credentialFingerprint ? [read.credentialFingerprint] : [],
+  );
+  let checkedAt = primary.checkedAt;
+  for (const read of usable) {
+    if (Date.parse(read.checkedAt) > Date.parse(checkedAt)) checkedAt = read.checkedAt;
   }
-  if (primary.unavailable?.reason === "probeFailed") return primary;
-  if (secondary.unavailable?.reason === "probeFailed") {
-    return externalUsage && !secondary.externalUsage ? { ...secondary, externalUsage } : secondary;
-  }
-  return primary;
+  return {
+    ...makeUsageLimits({ checkedAt, windows: usable.flatMap((read) => read.windows) }),
+    ...(fingerprints.length > 0 ? { credentialFingerprint: fingerprints.join("+") } : {}),
+    ...(externalUsage ? { externalUsage } : {}),
+  };
 }
