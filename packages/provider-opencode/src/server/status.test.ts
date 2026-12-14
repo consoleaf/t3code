@@ -29,7 +29,7 @@ import {
   type OpenCode2AgentListing,
   type OpenCode2Model,
 } from "./status.ts";
-import { readOpenCodeGoUsageLimits } from "./usageLimits.ts";
+import { mergeUsageLimits, readOpenCodeGoUsageLimits, readZaiUsageLimits } from "./usageLimits.ts";
 import { probeOpenCodeRuntime } from "./versionProbe.ts";
 import {
   OPENCODE_1_RESPONSES,
@@ -230,6 +230,142 @@ it.effect(
         );
       }
     }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
+it.effect(
+  "reads Z.ai limits with raw Authorization header and maps session, weekly, and MCP windows",
+  () =>
+    Effect.gen(function* () {
+      const rollingResetMs = Date.parse("2026-10-07T22:55:05.649Z");
+      const weeklyResetMs = Date.parse("2026-10-14T17:54:54.983Z");
+      const mcpResetMs = Date.parse("2026-10-09T14:00:07.998Z");
+      const limits = yield* readZaiUsageLimits({
+        enabled: true,
+        serverUrl: "",
+        environment: { XDG_DATA_HOME: "/instance/data", ZAI_API_KEY: "env-key" },
+      }).pipe(
+        Effect.provideService(
+          FileSystem.FileSystem,
+          FileSystem.makeNoop({
+            readFileString: (path) => {
+              NodeAssert.equal(path, "/instance/data/opencode/auth.json");
+              return Effect.succeed(
+                JSON.stringify({ "zai-coding-plan": { type: "api", key: "zai-key" } }),
+              );
+            },
+          }),
+        ),
+        Effect.provideService(
+          HttpClient.HttpClient,
+          HttpClient.make((request) => {
+            NodeAssert.equal(request.url, "https://api.z.ai/api/monitor/usage/quota/limit");
+            NodeAssert.equal(request.headers.authorization, "zai-key");
+            return Effect.succeed(
+              HttpClientResponse.fromWeb(
+                request,
+                Response.json({
+                  code: 200,
+                  msg: "Operation successful",
+                  success: true,
+                  data: {
+                    limits: [
+                      {
+                        type: "TOKENS_LIMIT",
+                        unit: 3,
+                        percentage: 5,
+                        nextResetTime: rollingResetMs,
+                      },
+                      {
+                        type: "TOKENS_LIMIT",
+                        unit: 6,
+                        percentage: 1,
+                        nextResetTime: weeklyResetMs,
+                      },
+                      { type: "TIME_LIMIT", unit: 5, percentage: 0, nextResetTime: mcpResetMs },
+                    ],
+                  },
+                }),
+              ),
+            );
+          }),
+        ),
+        Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+      );
+      NodeAssert.equal(limits.unavailable, undefined);
+      NodeAssert.equal(typeof limits.credentialFingerprint, "string");
+      NodeAssert.deepEqual(
+        limits.windows.map(({ id, kind, usedPercent, resetsAt, providerIds, modelIds }) => ({
+          id,
+          kind,
+          usedPercent,
+          resetsAt,
+          providerIds,
+          modelIds,
+        })),
+        [
+          {
+            id: "zai_rolling",
+            kind: "session",
+            usedPercent: 5,
+            resetsAt: "2026-10-07T22:55:05.649Z",
+            providerIds: ["zai-coding-plan", "zai"],
+            modelIds: undefined,
+          },
+          {
+            id: "zai_weekly",
+            kind: "weekly",
+            usedPercent: 1,
+            resetsAt: "2026-10-14T17:54:54.983Z",
+            providerIds: ["zai-coding-plan", "zai"],
+            modelIds: undefined,
+          },
+          {
+            id: "zai_mcp",
+            kind: "other",
+            usedPercent: 0,
+            resetsAt: "2026-10-09T14:00:07.998Z",
+            providerIds: undefined,
+            modelIds: [],
+          },
+        ],
+      );
+    }),
+);
+
+it.effect("merges OpenCode Go and Z.ai usage limits when both are configured", () =>
+  Effect.sync(() => {
+    const goLimits = {
+      checkedAt: "2026-10-07T12:00:00.000Z",
+      credentialFingerprint: "go-fp",
+      windows: [
+        {
+          id: "go_rolling",
+          kind: "session" as const,
+          label: "Go · Session",
+          usedPercent: 10,
+        },
+      ],
+    };
+    const zaiLimits = {
+      checkedAt: "2026-10-07T12:00:01.000Z",
+      credentialFingerprint: "zai-fp",
+      windows: [
+        {
+          id: "zai_rolling",
+          kind: "session" as const,
+          label: "Z.ai · 5h",
+          usedPercent: 25,
+        },
+      ],
+    };
+    const merged = mergeUsageLimits(goLimits, zaiLimits);
+    NodeAssert.equal(merged.unavailable, undefined);
+    NodeAssert.equal(merged.credentialFingerprint, "go-fp+zai-fp");
+    NodeAssert.deepEqual(
+      merged.windows.map((window) => window.id),
+      ["go_rolling", "zai_rolling"],
+    );
+  }),
 );
 
 const runtimeMock = {

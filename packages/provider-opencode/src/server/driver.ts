@@ -39,7 +39,7 @@ import type { ProviderTextGeneration } from "@t3tools/provider-core/server/textG
 import { ProviderDriverError } from "@t3tools/provider-core/server/errors";
 import { openCodeUsageReader, type OpenCodeUsageReaderEnv } from "./usage.ts";
 import { withUsageAccess } from "@t3tools/provider-core/server/usageLimits";
-import { readOpenCodeGoUsageLimits } from "./usageLimits.ts";
+import { mergeUsageLimits, readOpenCodeGoUsageLimits, readZaiUsageLimits } from "./usageLimits.ts";
 import {
   loadOpenCode2Agents,
   loadOpenCode2Catalog,
@@ -588,8 +588,21 @@ export const OpenCodeDriver: ProviderDriver<
       Effect.provideService(HttpClient.HttpClient, httpClient),
       Effect.provideService(Digest.Digest, digest),
     );
+    const zaiUsageLimits = withUsageAccess(
+      usageAccess,
+      readZaiUsageLimits({
+        enabled: effectiveConfig.enabled,
+        serverUrl: effectiveConfig.serverUrl,
+        environment: processEnv,
+      }),
+    ).pipe(
+      Effect.provideService(FileSystem.FileSystem, fileSystem),
+      Effect.provideService(Path.Path, pathService),
+      Effect.provideService(HttpClient.HttpClient, httpClient),
+      Effect.provideService(Digest.Digest, digest),
+    );
     let unsupportedUsageVersion: string | undefined;
-    const checkUsageLimits = Effect.gen(function* () {
+    const checkOpenCodeUsageLimits = Effect.gen(function* () {
       if (!effectiveConfig.enabled) return yield* legacyUsageLimits;
       const runtime = yield* runtimeProbe.get;
       if (runtime.generation === "v1" || runtime.version === unsupportedUsageVersion)
@@ -615,6 +628,11 @@ export const OpenCodeDriver: ProviderDriver<
           },
         })),
       ),
+    );
+    const checkUsageLimits = Effect.all([checkOpenCodeUsageLimits, zaiUsageLimits], {
+      concurrency: "unbounded",
+    }).pipe(
+      Effect.map(([openCodeLimits, zaiLimits]) => mergeUsageLimits(openCodeLimits, zaiLimits)),
     );
     const checkProvider = Effect.all(
       {
