@@ -267,6 +267,10 @@ describe("OpenCode2Client usage limits", () => {
       assert.isTrue(
         first?.windows.every((window) => window.resetsAt === "2026-11-01T00:00:00.000Z"),
       );
+      assert.deepStrictEqual(
+        first?.windows.slice(0, 3).map((window) => window.windowDurationMins),
+        [300, 10_080, 44_640],
+      );
       assert.include(first?.windows[3]?.label ?? "", "Shared");
       assert.include(first?.windows[4]?.label ?? "", "Model A");
       assert.deepStrictEqual(first?.windows[4]?.modelIds, ["opencode/a"]);

@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vite-plus/test";
+import * as DateTime from "effect/DateTime";
 
-import { applyUsageLimitsUpdate, resolveUsageLimitsAfterProbe } from "./usageLimits.ts";
+import {
+  applyUsageLimitsUpdate,
+  calendarMonthDurationMins,
+  resolveUsageLimitsAfterProbe,
+} from "./usageLimits.ts";
 
 const checkedAt = "2026-09-03T12:00:00.000Z";
 const session = {
@@ -71,6 +76,19 @@ describe("applyUsageLimitsUpdate", () => {
       checkedAt: "2026-09-03T12:00:05.000Z",
       windows: [{ ...session, usedPercent: 55 }, weekly],
     });
+  });
+});
+
+describe("calendarMonthDurationMins", () => {
+  it("measures a month back to the same day, clamped to the previous month's end", () => {
+    const days = (resetsAt: string) =>
+      calendarMonthDurationMins(DateTime.makeUnsafe(resetsAt)) / 1_440;
+    expect(days("2026-12-14T12:01:09.998Z")).toBe(30);
+    expect(days("2026-09-17T12:00:00.000Z")).toBe(31);
+    expect(days("2027-03-15T00:00:00.000Z")).toBe(28);
+    expect(days("2028-03-15T00:00:00.000Z")).toBe(29);
+    expect(days("2026-03-31T00:00:00.000Z")).toBe(31);
+    expect(days("2026-01-31T00:00:00.000Z")).toBe(31);
   });
 });
 

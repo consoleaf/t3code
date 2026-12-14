@@ -1,5 +1,6 @@
 import type { ServerProviderUsageWindow } from "@t3tools/contracts";
 import {
+  calendarMonthDurationMins,
   clampPercent,
   makeUnavailableUsageLimits,
   makeUsageLimits,
@@ -140,7 +141,9 @@ export const readServerUsageLimits = Effect.fn("OpenCode2Client.usageLimits")(fu
           label: `Go · ${label}`,
           usedPercent: meter.limited ? 100 : clampPercent(meter.percent),
           resetsAt: resetTime(meter.resetsAt),
-          ...(duration === undefined ? {} : { windowDurationMins: duration }),
+          // Months vary in length, so the monthly window is measured back from its reset.
+          windowDurationMins:
+            duration ?? calendarMonthDurationMins(DateTime.makeUnsafe(meter.resetsAt)),
         });
       }
     }

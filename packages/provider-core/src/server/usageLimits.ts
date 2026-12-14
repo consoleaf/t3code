@@ -17,6 +17,16 @@ export function clampPercent(value: number): number {
   return Number.isFinite(value) ? Math.max(0, Math.min(100, value)) : 0;
 }
 
+/**
+ * Length in minutes of the calendar month that ends at `resetsAt`. Usage endpoints say when
+ * a monthly window resets but not how long it is, and clients derive pace from the length.
+ */
+export function calendarMonthDurationMins(resetsAt: DateTime.Utc): number {
+  // Subtracting a month clamps to its last day, so a reset on the 31st starts on February 28th.
+  const start = DateTime.subtract(resetsAt, { months: 1 });
+  return (resetsAt.epochMilliseconds - start.epochMilliseconds) / 60_000;
+}
+
 function sortWindows(
   windows: Iterable<ServerProviderUsageWindow>,
 ): ReadonlyArray<ServerProviderUsageWindow> {
