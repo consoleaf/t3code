@@ -662,6 +662,32 @@ const WATCHED_DIRECTORIES = 16;
 interface WatchedCatalog {
   readonly read: Effect.Effect<ReadonlyArray<OpenCode2Model>, OpenCodeRuntime.OpenCodeRuntimeError>;
   previous: string | undefined;
+  /** Fingerprint of the last agent roster this entry compared; undefined when it tracks none. */
+  previousAgents: string | undefined;
+}
+
+/**
+ * A fresh server materializes its agent roster lazily; a read racing that returns []. Reads
+ * through this cell serve the last non-empty roster until a new one lands, so a rotation never
+ * publishes an agentless catalog. A removal to zero agents clears only on a T3 restart.
+ */
+export function makeStickyOpenCode2AgentRoster(): {
+  wrap<E, R>(
+    read: Effect.Effect<ReadonlyArray<OpenCode2AgentListing>, E, R>,
+  ): Effect.Effect<ReadonlyArray<OpenCode2AgentListing>, E, R>;
+} {
+  let last: ReadonlyArray<OpenCode2AgentListing> = [];
+  return {
+    wrap: (read) =>
+      read.pipe(
+        Effect.flatMap((roster) =>
+          Effect.sync(() => {
+            if (roster.length > 0) last = roster;
+            return roster.length > 0 ? roster : last;
+          }),
+        ),
+      ),
+  };
 }
 
 /**
@@ -691,22 +717,45 @@ export const makeOpenCode2CatalogWatch = Effect.fn(
       ReadonlyArray<OpenCode2Model>,
       OpenCodeRuntime.OpenCodeRuntimeError
     > = watched.read,
-    force = false,
+    agents?: Effect.Effect<ReadonlyArray<OpenCode2AgentListing>, never>,
   ) =>
-    read.pipe(
-      Effect.flatMap((catalog) => {
-        const fingerprint = catalog.length > 0 ? catalogFingerprint(catalog) : undefined;
-        if (fingerprint === undefined) return Effect.void;
-        if (!force && fingerprint === watched.previous) return Effect.void;
-        watched.previous = fingerprint;
-        return changed(catalog);
-      }),
-      // A stopped server fails every read; that must not discard the catalog it had listed.
-      Effect.retry({ times: 3, schedule: Schedule.spaced("1 second") }),
-      // Nothing else bounds this read, and one that hangs would hold every later change.
-      Effect.timeout("30 seconds"),
-      Effect.ignore,
-    );
+    Effect.suspend(() => {
+      type Settled = {
+        readonly catalog: ReadonlyArray<OpenCode2Model>;
+        readonly roster: ReadonlyArray<OpenCode2AgentListing> | undefined;
+      };
+      const combined: Effect.Effect<Settled, OpenCodeRuntime.OpenCodeRuntimeError> =
+        agents === undefined
+          ? read.pipe(Effect.map((catalog): Settled => ({ catalog, roster: undefined })))
+          : Effect.all([read, agents], { concurrency: "unbounded" }).pipe(
+              Effect.map(([catalog, roster]): Settled => ({ catalog, roster })),
+            );
+      return combined.pipe(
+        Effect.flatMap(({ catalog, roster }) => {
+          const fingerprint = catalog.length > 0 ? catalogFingerprint(catalog) : undefined;
+          if (fingerprint === undefined) return Effect.void;
+          // A machine follow rides the agent roster in the same fingerprint: agents materialize
+          // lazily after models on a fresh server, and every idle rotation re-settles an
+          // identical catalog — only a catalog OR roster change re-emits, so the picker's agent
+          // option never flickers while a server settles.
+          const rosterFingerprint = roster === undefined ? undefined : JSON.stringify(roster);
+          const unchanged =
+            fingerprint === watched.previous &&
+            (rosterFingerprint === undefined
+              ? watched.previousAgents === undefined
+              : rosterFingerprint === watched.previousAgents);
+          if (unchanged) return Effect.void;
+          watched.previous = fingerprint;
+          if (rosterFingerprint !== undefined) watched.previousAgents = rosterFingerprint;
+          return changed(catalog);
+        }),
+        // A stopped server fails every read; that must not discard the catalog it had listed.
+        Effect.retry({ times: 3, schedule: Schedule.spaced("1 second") }),
+        // Nothing else bounds this read, and one that hangs would hold every later change.
+        Effect.timeout("30 seconds"),
+        Effect.ignore,
+      );
+    });
   return {
     /** The newest machine catalog the watch read; undefined when the last check knows better. */
     changes: SubscriptionRef.changes(latest),
@@ -721,6 +770,7 @@ export const makeOpenCode2CatalogWatch = Effect.fn(
       subscribe: Effect.Effect<Stream.Stream<{ readonly type: string }, SE>, E, Scope.Scope>,
       read: Effect.Effect<ReadonlyArray<OpenCode2Model>, OpenCodeRuntime.OpenCodeRuntimeError>,
       directory?: { readonly cwd: string; readonly settled?: ReadonlyArray<OpenCode2Model> },
+      agents?: Effect.Effect<ReadonlyArray<OpenCode2AgentListing>, never>,
     ) =>
       Effect.suspend(() => {
         const started = following?.server !== server;
@@ -729,14 +779,18 @@ export const makeOpenCode2CatalogWatch = Effect.fn(
           : following!;
         following = watching;
         if (directory === undefined) {
-          watching.machine = { read, previous: watching.machine?.previous };
+          watching.machine = {
+            read,
+            previous: watching.machine?.previous,
+            previousAgents: watching.machine?.previousAgents,
+          };
         } else {
           const { cwd, settled } = directory;
           const previous = settled?.length
             ? catalogFingerprint(settled)
             : watching.directories.get(cwd)?.previous;
           watching.directories.delete(cwd);
-          watching.directories.set(cwd, { read, previous });
+          watching.directories.set(cwd, { read, previous, previousAgents: undefined });
           for (const oldest of watching.directories.keys()) {
             if (watching.directories.size <= WATCHED_DIRECTORIES) break;
             watching.directories.delete(oldest);
@@ -744,7 +798,7 @@ export const makeOpenCode2CatalogWatch = Effect.fn(
         }
         const requested = Queue.offer(reads, undefined).pipe(Effect.asVoid);
         if (!started) return requested;
-        const rereadAll = (force = false) =>
+        const rereadAll = () =>
           Effect.suspend(() =>
             Effect.forEach(
               [
@@ -754,12 +808,12 @@ export const makeOpenCode2CatalogWatch = Effect.fn(
                         watching.machine,
                         (catalog) => SubscriptionRef.set(latest, catalog),
                         undefined,
-                        force,
+                        agents,
                       ),
                     ]
                   : []),
                 ...Array.from(watching.directories, ([cwd, watched]) =>
-                  reread(watched, () => Queue.offer(rescans, cwd), undefined, force),
+                  reread(watched, () => Queue.offer(rescans, cwd)),
                 ),
               ],
               (effect) => effect,
@@ -777,30 +831,21 @@ export const makeOpenCode2CatalogWatch = Effect.fn(
                 readSettledOpenCode2Catalog(machine.read, environment).pipe(
                   Effect.map(Option.getOrElse((): ReadonlyArray<OpenCode2Model> => [])),
                 ),
+                agents,
               );
         });
-        // Agents materialize after models on a fresh server; agent.updated says when they land.
-        let agentTouched = false;
+        // Agents materialize after models on a fresh server; either event says a read is due.
         const watch = subscribe.pipe(
           Effect.tap(() => settleMachine),
           Effect.flatMap((events) =>
             events.pipe(
-              Stream.tap((event) =>
-                Effect.sync(() => {
-                  agentTouched = agentTouched || event.type === "agent.updated";
-                }),
-              ),
               Stream.filter(
                 (event) => event.type === "model.updated" || event.type === "agent.updated",
               ),
               Stream.merge(Stream.fromQueue(reads), { haltStrategy: "left" }),
               // OpenCode announces one change as a burst of events.
               Stream.debounce("250 millis"),
-              Stream.runForEach(() => {
-                const force = agentTouched;
-                agentTouched = false;
-                return rereadAll(force);
-              }),
+              Stream.runForEach(() => rereadAll()),
               Effect.ignore,
             ),
           ),

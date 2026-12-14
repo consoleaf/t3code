@@ -25,6 +25,7 @@ import {
   checkOpenCodeProviderStatus,
   makeOpenCode2CatalogWatch,
   makeOpenCode2ModelLoader,
+  makeStickyOpenCode2AgentRoster,
   openCode2ProviderModels,
   type OpenCode2AgentListing,
   type OpenCode2Model,
@@ -969,6 +970,13 @@ const model = (id: string): OpenCode2Model => ({
   variants: [],
 });
 
+const agent = (id: string): OpenCode2AgentListing => ({
+  id,
+  name: id,
+  mode: "primary",
+  hidden: false,
+});
+
 it.effect("publishes the catalog OpenCode lists after its startup snapshot had settled", () =>
   Effect.gen(function* () {
     const startup = [model("startup-only")];
@@ -1002,7 +1010,7 @@ it.effect("publishes the catalog OpenCode lists after its startup snapshot had s
   }),
 );
 
-it.effect("republishes an unchanged catalog when the server's agents update", () =>
+it.effect("republishes an unchanged catalog only when the agent roster changes", () =>
   Effect.gen(function* () {
     const live = [model("live-only")];
     const read = Effect.succeed(live);
@@ -1014,20 +1022,59 @@ it.effect("republishes an unchanged catalog when the server's agents update", ()
         seen.push(catalog);
       }),
     ).pipe(Effect.forkScoped);
-    yield* watch.follow("server", Effect.succeed(Stream.fromQueue(events)), read);
+    let roster: ReadonlyArray<OpenCode2AgentListing> = [];
+    const agentsRead = Effect.sync(() => roster);
+    yield* watch.follow(
+      "server",
+      Effect.succeed(Stream.fromQueue(events)),
+      read,
+      undefined,
+      agentsRead,
+    );
     yield* TestClock.adjust("1 second");
     // The subscription replays the current (undefined) value, then the settled catalog lands.
     NodeAssert.deepEqual(seen, [undefined, live]);
 
-    // Agents land after models on a fresh server; the unchanged catalog must still republish.
+    // Agents materialize after models on a fresh server: the roster change re-emits the catalog
+    // so the picker's agent option arrives.
+    roster = [agent("sisyphus")];
     yield* Queue.offer(events, { type: "agent.updated" });
     yield* TestClock.adjust("1 second");
     NodeAssert.deepEqual(seen, [undefined, live, live]);
 
+    // An idle rotation re-settles the same catalog with the same roster: nothing re-emits, or
+    // the picker's agent option would flicker on every rotation.
+    yield* Queue.offer(events, { type: "agent.updated" });
+    yield* TestClock.adjust("1 second");
+    NodeAssert.deepEqual(seen, [undefined, live, live]);
+
+    // A later roster change still re-emits the unchanged catalog.
+    roster = [agent("sisyphus"), agent("atlas")];
+    yield* Queue.offer(events, { type: "model.updated" });
+    yield* TestClock.adjust("1 second");
+    NodeAssert.deepEqual(seen, [undefined, live, live, live]);
+
     // Unrelated events still publish nothing.
     yield* Queue.offer(events, { type: "session.updated" });
     yield* TestClock.adjust("1 second");
-    NodeAssert.deepEqual(seen, [undefined, live, live]);
+    NodeAssert.deepEqual(seen, [undefined, live, live, live]);
+  }),
+);
+
+it.effect("serves the last non-empty roster when a fresh server reads empty", () =>
+  Effect.gen(function* () {
+    let current: ReadonlyArray<OpenCode2AgentListing> = [];
+    const cell = makeStickyOpenCode2AgentRoster();
+    const read = cell.wrap(Effect.sync(() => current));
+    // A cold driver has no roster yet: an empty read stays empty.
+    NodeAssert.deepEqual(yield* read, []);
+    current = [agent("sisyphus")];
+    NodeAssert.deepEqual(yield* read, [agent("sisyphus")]);
+    // A read racing a fresh server's lazy materialization returns the previous roster.
+    current = [];
+    NodeAssert.deepEqual(yield* read, [agent("sisyphus")]);
+    current = [agent("atlas")];
+    NodeAssert.deepEqual(yield* read, [agent("atlas")]);
   }),
 );
 

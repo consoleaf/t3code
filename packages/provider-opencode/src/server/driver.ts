@@ -50,6 +50,7 @@ import {
   followOpenCode2Scans,
   loadOpenCode2Workspace,
   makeOpenCode2CatalogWatch,
+  makeStickyOpenCode2AgentRoster,
   makeOpenCode2ModelLoader,
   makePendingOpenCodeProvider,
   openCode2CommandsToServerProviderSlashCommands,
@@ -414,6 +415,10 @@ export const OpenCodeDriver: ProviderDriver<
         Effect.provideService(OpenCode2Server.OpenCode2Server, openCode2Server),
       ),
     });
+    // A fresh server materializes its roster lazily; reads through this cell serve the last
+    // non-empty roster, so an idle rotation never drops the picker's agent option. The watch
+    // also compares the roster in its fingerprint, so an identical re-settle emits nothing.
+    const agentRosterCell = makeStickyOpenCode2AgentRoster();
     const catalogWatch = yield* makeOpenCode2CatalogWatch(processEnv);
     // An external server may not have the host's cwd; without a location it uses its own default.
     const machineDirectory = (connection: OpenCode2Server.OpenCode2Connection) =>
@@ -423,6 +428,9 @@ export const OpenCodeDriver: ProviderDriver<
         connection.url,
         connection.events,
         loadOpenCode2DirectoryCatalog(connection.client, machineDirectory(connection)),
+        undefined,
+        // Declared below; the closure only runs after driver construction completes.
+        stickyOpenCode2AgentRoster,
       );
     // Locations whose scan T3 saw end on the current server; a scan is announced only once.
     let scans = { url: "", scanned: new Set<string>() };
@@ -502,6 +510,7 @@ export const OpenCodeDriver: ProviderDriver<
         loadOpenCode2Agents(connection.client, machineDirectory(connection)),
       )
       .pipe(Effect.orElseSucceed((): ReadonlyArray<OpenCode2AgentListing> => []));
+    const stickyOpenCode2AgentRoster = agentRosterCell.wrap(openCode2AgentRoster);
     const listOpenCode2Workspace = (cwd: string) =>
       openCode2Server.withConnection((connection) =>
         Effect.gen(function* () {
@@ -654,7 +663,7 @@ export const OpenCodeDriver: ProviderDriver<
           host.paths.cwd,
           runtimeProbe.refresh,
           loadOpenCode2Models,
-          openCode2AgentRoster,
+          stickyOpenCode2AgentRoster,
           processEnv,
           host.compatibility,
         ).pipe(
@@ -849,7 +858,7 @@ export const OpenCodeDriver: ProviderDriver<
                 // Server models moved: re-list agents so a late roster still reaches the picker.
                 // Agents live only in v2 flows (this watch, the version-gated check) so a 1.x
                 // binary never pays a v2 server connection.
-                const roster = yield* openCode2AgentRoster;
+                const roster = yield* stickyOpenCode2AgentRoster;
                 // An empty read is the fresh-server race (agents land after models), never a
                 // removal to trust: keep the last roster until a non-empty one replaces it.
                 if (roster.length > 0) agents = roster;
@@ -917,7 +926,7 @@ export const OpenCodeDriver: ProviderDriver<
                                   }),
                                 ),
                               ),
-                              agents: loadOpenCode2Agents(client, cwd),
+                              agents: agentRosterCell.wrap(loadOpenCode2Agents(client, cwd)),
                             },
                             { concurrency: "unbounded" },
                           );
