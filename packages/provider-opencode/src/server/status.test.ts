@@ -550,6 +550,61 @@ it.effect("reads Kimi's ratio pools and measures the monthly pool as a calendar 
   }),
 );
 
+// What /coding/v1/usages gave for the 5h window on 2026-12-15: the limit counted 83 of 100 spent
+// while its ratio pool stayed at zero. The reset time is a stand-in.
+const KIMI_SPENT_5H = {
+  limits: [
+    {
+      window: { duration: 300, timeUnit: "TIME_UNIT_MINUTE" },
+      detail: {
+        limit: "100",
+        used: "83",
+        remaining: "17",
+        resetTime: "2026-12-15T05:25:54.703545Z",
+      },
+    },
+  ],
+};
+
+it.effect("keeps a spent Kimi limit when its ratio pool still reads zero", () =>
+  Effect.gen(function* () {
+    const limits = yield* readKimi({ ...KIMI_SPENT_5H, usages: { limit_5h: { used_ratio: 0 } } });
+    NodeAssert.equal(limits.unavailable, undefined);
+    NodeAssert.deepEqual(describeKimiWindows(limits), [
+      {
+        id: "kimi_300",
+        kind: "session",
+        label: "Kimi · 5h",
+        usedPercent: 83,
+        windowDurationMins: 300,
+        resetsAt: "2026-12-15T05:25:54.703Z",
+        providerIds: KIMI_PROVIDERS,
+      },
+    ]);
+  }),
+);
+
+it.effect("still lets a Kimi ratio pool with spend set the percentage and its reset", () =>
+  Effect.gen(function* () {
+    const limits = yield* readKimi({
+      ...KIMI_SPENT_5H,
+      usages: { limit_5h: { used_ratio: 0.5, reset_time: "2026-12-15T06:00:00Z" } },
+    });
+    NodeAssert.equal(limits.unavailable, undefined);
+    NodeAssert.deepEqual(describeKimiWindows(limits), [
+      {
+        id: "kimi_300",
+        kind: "session",
+        label: "Kimi · 5h",
+        usedPercent: 50,
+        windowDurationMins: 300,
+        resetsAt: "2026-12-15T06:00:00.000Z",
+        providerIds: KIMI_PROVIDERS,
+      },
+    ]);
+  }),
+);
+
 it.effect("reads the monthly total that older Kimi plans report beside their limits", () =>
   Effect.gen(function* () {
     const limits = yield* readKimi({
