@@ -2220,6 +2220,17 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           leafCursorStale = true;
           return null;
         }
+        // A leaf outside its page is a rewind target or an append that raced the page. Only a whole tree
+        // that still reaches the old leaf from it (or lacks the leaf entirely) tells the two apart.
+        if (
+          listing.leafId !== null &&
+          !listing.entries.has(listing.leafId) &&
+          (!tree.entries.has(listing.leafId) ||
+            walkPiBranch(tree.entries, listing.leafId, previousLeaf)?.reachedStop === true)
+        ) {
+          leafCursorStale = true;
+          return null;
+        }
         lastKnownLeaf = listing.leafId;
         leafCursorStale = false;
         const turnStartEntryId = turnWalk.userEntryIds.at(-1);
