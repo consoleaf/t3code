@@ -501,12 +501,17 @@ const kimiPlan: UsagePlan = {
         ] as const) {
           const ratio = pool(name);
           if (!ratio) continue;
+          const at = kimiReset(ratio.reset_time ?? ratio.resetTime);
+          const limitSpent = windows.get(mins)?.usedPercent ?? 0;
+          // A pool that stays at zero while the limit counts its spend is not this plan's meter,
+          // so the limit stands.
+          if (ratio.used_ratio === 0 && Option.isNone(at) && limitSpent > 0) continue;
           put(mins, {
             id: `kimi_${mins}`,
             ...kimiWindow(mins),
             windowDurationMins: mins,
             usedPercent: clampPercent(ratio.used_ratio * 100),
-            ...kimiResetsAt(kimiReset(ratio.reset_time ?? ratio.resetTime)),
+            ...kimiResetsAt(at),
           });
         }
         return [...windows.values()];
