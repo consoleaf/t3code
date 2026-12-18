@@ -3666,6 +3666,193 @@ describe("PiAdapterV2", () => {
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
+  it.effect("does not reconcile a leaf past a torn entries page as a native rewind", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakePi;
+      const { runtime, takeEvent } = yield* openRuntime(fake);
+      const root = { type: "model_change", id: "root", parentId: null };
+      const user = (id: string, parentId: string) => ({
+        type: "message",
+        id,
+        parentId,
+        message: { role: "user", content: [{ type: "text", text: id }] },
+      });
+      const reply = (id: string, parentId: string) => ({
+        type: "message",
+        id,
+        parentId,
+        message: { role: "assistant", content: [] },
+      });
+      fake.queueEntries({ entries: [root], leafId: "root" });
+      const providerThread = yield* runtime.ensureThread({
+        threadId: THREAD_ID,
+        modelSelection: modelSelection("default"),
+        runtimePolicy,
+      });
+      const settle = Effect.fnUntraced(function* (
+        text: string,
+        runOrdinal: number,
+        ...listings: ReadonlyArray<unknown>
+      ) {
+        yield* startTurn(runtime, providerThread, "default", [], text, undefined, runOrdinal);
+        yield* fake.takeRequest("prompt");
+        for (const listing of listings) fake.queueEntries(listing);
+        yield* fake.emit({ type: "response", command: "prompt", success: true });
+        yield* fake.emit({ type: "agent_start" });
+        yield* fake.emit({ type: "agent_settled" });
+        const turn = yield* takeEvent(
+          (event) =>
+            event.type === "provider_turn.updated" && event.providerTurn.status === "completed",
+        );
+        const thread = yield* takeEvent(
+          (event) =>
+            event.type === "provider_thread.updated" && event.providerThread.status === "idle",
+        );
+        yield* takeEvent((event) => event.type === "turn.terminal");
+        return {
+          turnRef:
+            turn.type === "provider_turn.updated" ? turn.providerTurn.nativeTurnRef : undefined,
+          head:
+            thread.type === "provider_thread.updated"
+              ? thread.providerThread.nativeConversationHeadRef?.nativeId
+              : undefined,
+          retained:
+            thread.type === "provider_thread.updated" ? thread.retainedNativeTurnIds : undefined,
+        };
+      });
+      const tree = [root, user("uA", "root"), reply("aA", "uA")];
+
+      const first = yield* settle("prompt A", 1, { entries: tree.slice(1), leafId: "aA" });
+      assert.equal(first.head, "aA");
+      // An append raced the entries page: the leaf sits past it while the whole tree still reaches the old leaf.
+      const torn = yield* settle(
+        "prompt B",
+        2,
+        { entries: [user("uB", "aA")], leafId: "bB" },
+        { entries: [...tree, user("uB", "aA"), reply("bB", "uB")], leafId: "bB" },
+      );
+      assert.isUndefined(torn.retained);
+      assert.isNotNull(torn.turnRef);
+      assert.isUndefined(torn.head);
+      // A whole-tree page torn the same way proves nothing either.
+      const recaptured = yield* settle("prompt C", 3, {
+        entries: [...tree, user("uB", "aA"), reply("bB", "uB"), user("uC", "bB")],
+        leafId: "cC",
+      });
+      assert.isUndefined(recaptured.retained);
+      assert.isUndefined(recaptured.head);
+      const whole = yield* settle("prompt D", 4, {
+        entries: [
+          ...tree,
+          user("uB", "aA"),
+          reply("bB", "uB"),
+          user("uC", "bB"),
+          reply("cC", "uC"),
+          user("uD", "cC"),
+          reply("dD", "uD"),
+        ],
+        leafId: "dD",
+      });
+      assert.isUndefined(whole.retained);
+      assert.equal(whole.head, "dD");
+      const next = yield* settle("prompt E", 5, {
+        entries: [user("uE", "dD"), reply("eE", "uE")],
+        leafId: "eE",
+      });
+      assert.deepEqual(next.turnRef, {
+        driver: PI_PROVIDER,
+        nativeId: "uE",
+        strength: "strong",
+      });
+      assert.isUndefined(next.retained);
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("does not mark the cursor stale for a quiet turn that leaves the leaf unchanged", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakePi;
+      const { runtime, takeEvent } = yield* openRuntime(fake);
+      const root = { type: "model_change", id: "root", parentId: null };
+      const user = (id: string, parentId: string) => ({
+        type: "message",
+        id,
+        parentId,
+        message: { role: "user", content: [{ type: "text", text: id }] },
+      });
+      const reply = (id: string, parentId: string) => ({
+        type: "message",
+        id,
+        parentId,
+        message: { role: "assistant", content: [] },
+      });
+      fake.queueEntries({ entries: [root], leafId: "root" });
+      const providerThread = yield* runtime.ensureThread({
+        threadId: THREAD_ID,
+        modelSelection: modelSelection("default"),
+        runtimePolicy,
+      });
+      const settle = Effect.fnUntraced(function* (
+        text: string,
+        runOrdinal: number,
+        ...listings: ReadonlyArray<unknown>
+      ) {
+        yield* startTurn(runtime, providerThread, "default", [], text, undefined, runOrdinal);
+        yield* fake.takeRequest("prompt");
+        for (const listing of listings) fake.queueEntries(listing);
+        yield* fake.emit({ type: "response", command: "prompt", success: true });
+        if (!text.startsWith("/")) {
+          yield* fake.emit({ type: "agent_start" });
+          yield* fake.emit({ type: "agent_settled" });
+        }
+        const turn = yield* takeEvent(
+          (event) =>
+            event.type === "provider_turn.updated" && event.providerTurn.status === "completed",
+        );
+        const thread = yield* takeEvent(
+          (event) =>
+            event.type === "provider_thread.updated" && event.providerThread.status === "idle",
+        );
+        yield* takeEvent((event) => event.type === "turn.terminal");
+        return {
+          turnRef:
+            turn.type === "provider_turn.updated" ? turn.providerTurn.nativeTurnRef : undefined,
+          head:
+            thread.type === "provider_thread.updated"
+              ? thread.providerThread.nativeConversationHeadRef?.nativeId
+              : undefined,
+        };
+      });
+
+      const first = yield* settle("prompt A", 1, {
+        entries: [user("uA", "root"), reply("aA", "uA")],
+        leafId: "aA",
+      });
+      assert.equal(first.head, "aA");
+      // A since page never carries its own anchor, so a turn that appended nothing answers with the same
+      // leaf and no entries. Pi samples the leaf after the page, so that answer is not torn.
+      const quiet = yield* settle("/noop", 2, { entries: [], leafId: "aA" });
+      assert.isNull(quiet.turnRef);
+      assert.equal(quiet.head, "aA");
+      const next = yield* settle("prompt C", 3, {
+        entries: [user("uC", "aA"), reply("cC", "uC")],
+        leafId: "cC",
+      });
+      assert.deepEqual(next.turnRef, {
+        driver: PI_PROVIDER,
+        nativeId: "uC",
+        strength: "strong",
+      });
+      // The cursor stayed fresh: both later turns still asked for a page since the same leaf.
+      assert.deepEqual(
+        fake
+          .allRequests()
+          .filter((request) => request.type === "get_entries")
+          .map((request) => request.since),
+        [undefined, "root", "aA", "aA"],
+      );
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
   it.effect.each([{ change: { model: "openai/model-b", thinking: "minimal" }, setModels: 2 }])(
     "reapplies the selection after an extension changes it natively (%o)",
     ({ change, setModels }) =>
