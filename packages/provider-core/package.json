@@ -27,6 +27,10 @@
       "types": "./src/server/auth.ts",
       "import": "./src/server/auth.ts"
     },
+    "./server/codingPlanUsageLimits": {
+      "types": "./src/server/codingPlanUsageLimits.ts",
+      "import": "./src/server/codingPlanUsageLimits.ts"
+    },
     "./server/collectStreamText": {
       "types": "./src/server/collectStreamText.ts",
       "import": "./src/server/collectStreamText.ts"

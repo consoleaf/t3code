@@ -39,8 +39,8 @@ import type { ProviderTextGeneration } from "@t3tools/provider-core/server/textG
 import { ProviderDriverError } from "@t3tools/provider-core/server/errors";
 import { openCodeUsageReader, type OpenCodeUsageReaderEnv } from "./usage.ts";
 import { withUsageAccess } from "@t3tools/provider-core/server/usageLimits";
+import { mergeUsageLimits } from "@t3tools/provider-core/server/codingPlanUsageLimits";
 import {
-  mergeUsageLimits,
   readKimiUsageLimits,
   readOpenCodeGoUsageLimits,
   readZaiUsageLimits,
