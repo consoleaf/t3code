@@ -30,8 +30,8 @@ import {
   type OpenCode2AgentListing,
   type OpenCode2Model,
 } from "./status.ts";
+import { mergeUsageLimits } from "@t3tools/provider-core/server/codingPlanUsageLimits";
 import {
-  mergeUsageLimits,
   readKimiUsageLimits,
   readOpenCodeGoUsageLimits,
   readZaiUsageLimits,
