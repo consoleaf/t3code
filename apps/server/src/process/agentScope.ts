@@ -19,6 +19,7 @@ import * as Semaphore from "effect/Semaphore";
 
 import * as ServerConfig from "../config.ts";
 import * as ProcessRunner from "../processRunner.ts";
+import { MANAGER_ENVIRONMENT_ARGS, parseDesktopSessionEnv } from "./desktopSessionEnv.ts";
 import * as ProviderProcesses from "./providerProcesses.ts";
 import { windowsKillJob } from "./windowsJob.ts";
 
@@ -135,7 +136,9 @@ export const make = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const hostEnvironment = yield* HostProcess.Environment;
-  const { stateDir } = yield* ServerConfig.ServerConfig;
+  const config = yield* ServerConfig.ServerConfig;
+  const { stateDir } = config;
+  const desktopLaunched = ServerConfig.isDesktopLaunched(config);
   const { hasOtherLiveOwner } = yield* ProviderProcesses.ProviderProcesses;
   const ownedSlice = ownedAgentSlice(stateDir);
   const layerScope = yield* Effect.scope;
@@ -160,6 +163,21 @@ export const make = Effect.gen(function* () {
 
   const run = (command: string, args: ReadonlyArray<string>) =>
     runner.run({ command, args, timeout: "5 seconds" }).pipe(Effect.option);
+
+  const noDesktopSession: Readonly<Record<string, string>> = {};
+
+  // Children inherit the server's environment. A server that outlives logins, such as a user
+  // service, holds either no session or the one it started in, so each scoped spawn reads the
+  // session the user manager holds: children get the desktop while someone is logged in and
+  // nothing otherwise. The desktop app starts its server inside the session, so it needs no read.
+  const readDesktopSessionEnv = Effect.fn("agentScope.readDesktopSessionEnv")(function* () {
+    if (desktopLaunched) return noDesktopSession;
+    const busctl = yield* resolve("busctl", hostEnvironment);
+    if (busctl === null) return noDesktopSession;
+    const output = yield* run(busctl, MANAGER_ENVIRONMENT_ARGS);
+    if (output._tag === "None" || output.value.code !== 0) return noDesktopSession;
+    return parseDesktopSessionEnv(output.value.stdout);
+  });
 
   const readCgroupFile = (controlGroup: string, file: string) =>
     fileSystem
@@ -534,6 +552,7 @@ export const make = Effect.gen(function* () {
       const owned = threadId !== undefined && !continuing;
       if (threadId !== undefined)
         yield* track(scope.systemctl, threadId, owned ? unit : undefined, shared === true);
+      const desktopEnv = yield* readDesktopSessionEnv();
       const systemdScope: AgentSystemdScope = {
         systemdRun: scope.systemdRun,
         runtimeDir: scope.runtimeDir,
@@ -543,6 +562,7 @@ export const make = Effect.gen(function* () {
         // unload the unit even when it fails.
         options: [
           ...SCOPE_OPTIONS,
+          ...Object.entries(desktopEnv).map(([key, value]) => `--setenv=${key}=${value}`),
           ...(scope.supportsOomPolicy
             ? [`--property=OOMPolicy=${continuing ? "continue" : "stop"}`]
             : []),

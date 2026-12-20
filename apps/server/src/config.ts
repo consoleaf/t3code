@@ -125,6 +125,10 @@ export const sampleRoutineSpans = (config: ServerConfig["Service"]) =>
 
 export const make = (config: ServerConfig["Service"]) => ServerConfig.of(config);
 
+/** Only the desktop app passes a bootstrap token; `serve --mode desktop` by hand has no supervisor. */
+export const isDesktopLaunched = (config: ServerConfig["Service"]): boolean =>
+  config.mode === "desktop" && config.desktopBootstrapToken !== undefined;
+
 export const otlpResource = (
   config: Pick<ServerConfig["Service"], "mode" | "otelEnvironment">,
   hostName: string,

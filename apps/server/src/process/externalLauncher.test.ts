@@ -488,6 +488,9 @@ it.effect.skipIf(windowsHost)(
               "HOME=/home/user",
               "WAYLAND_DISPLAY=wayland-1",
               "XAUTHORITY=/home/user/auth files/cookie",
+              "XDG_CONFIG_DIRS=/home/user/.config/kdedefaults:/etc/xdg",
+              // The manager also carries the session's secrets; only the session variables go through.
+              "PAM_KWALLET5_LOGIN=hunter2",
             ],
           }),
         }),
@@ -497,6 +500,7 @@ it.effect.skipIf(windowsHost)(
           WAYLAND_DISPLAY: "wayland-1",
           // Raw, not the $'...' quoting `systemctl show-environment` would print.
           XAUTHORITY: "/home/user/auth files/cookie",
+          XDG_CONFIG_DIRS: "/home/user/.config/kdedefaults:/etc/xdg",
         },
       );
       assert.deepEqual(yield* launchEnv({ stdout: "invalid JSON" }), { PATH: binDir });

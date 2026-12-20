@@ -27,13 +27,17 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
-import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import { makeStaleWhileRevalidate } from "../environment/staleWhileRevalidate.ts";
 import * as WindowsShellOpen from "./windowsShellOpen.ts";
+import {
+  MANAGER_ENVIRONMENT_ARGS,
+  hasGraphicalLinuxSession,
+  parseDesktopSessionEnv,
+} from "./desktopSessionEnv.ts";
 import * as DesktopTelemetryReceiver from "../resourceTelemetry/DesktopTelemetryReceiver.ts";
 import { toHostDrivePath } from "../workspace/hostDrivePath.ts";
 import { WindowsVerbatimSpawn } from "./windowsVerbatimSpawn.ts";
@@ -259,12 +263,6 @@ function resolveWindowsBrowserLaunch(
       stderr: "ignore",
     },
   };
-}
-
-function hasGraphicalLinuxSession(env: NodeJS.ProcessEnv): boolean {
-  return [env.DISPLAY, env.WAYLAND_DISPLAY].some(
-    (value) => value !== undefined && value.trim().length > 0,
-  );
 }
 
 function fileManagerCommandForPlatform(
@@ -931,18 +929,6 @@ const launchEditor = Effect.fn("externalLauncher.launchEditor")(function* (
   yield* launchEditorProcess(launch);
 });
 
-const GRAPHICAL_SESSION_ENV_KEYS: ReadonlySet<string> = new Set([
-  "DISPLAY",
-  "WAYLAND_DISPLAY",
-  "XAUTHORITY",
-]);
-
-// The user manager's environment over D-Bus. `systemctl show-environment` would
-// shell-quote values with spaces as $'...', while this JSON carries them raw.
-const decodeManagerEnvironment = Schema.decodeUnknownEffect(
-  Schema.fromJsonString(Schema.Struct({ data: Schema.Array(Schema.String) })),
-);
-
 // Boot services miss the desktop environment imported later into the systemd user manager.
 const readGraphicalSessionEnv = Effect.fn("externalLauncher.readGraphicalSessionEnv")(
   function* () {
@@ -952,30 +938,12 @@ const readGraphicalSessionEnv = Effect.fn("externalLauncher.readGraphicalSession
     }
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
     const output = yield* spawner.string(
-      ChildProcess.make(
-        "busctl",
-        [
-          "--user",
-          "--json=short",
-          "get-property",
-          "org.freedesktop.systemd1",
-          "/org/freedesktop/systemd1",
-          "org.freedesktop.systemd1.Manager",
-          "Environment",
-        ],
-        { stdin: "ignore", stderr: "ignore" },
-      ),
-    );
-    const { data } = yield* decodeManagerEnvironment(output);
-    return Object.fromEntries(
-      data.flatMap((line) => {
-        const separator = line.indexOf("=");
-        const key = line.slice(0, separator);
-        return separator > 0 && GRAPHICAL_SESSION_ENV_KEYS.has(key)
-          ? [[key, line.slice(separator + 1)]]
-          : [];
+      ChildProcess.make("busctl", [...MANAGER_ENVIRONMENT_ARGS], {
+        stdin: "ignore",
+        stderr: "ignore",
       }),
     );
+    return parseDesktopSessionEnv(output);
   },
   Effect.timeout("2 seconds"),
   Effect.orElseSucceed((): NodeJS.ProcessEnv => ({})),

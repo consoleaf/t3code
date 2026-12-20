@@ -52,6 +52,8 @@ const withFakeSystemd = <A, E>(
     noBinSh = false,
     noScopes = false,
     relativePath = false,
+    managerEnvironment = "",
+    desktopLaunched = false,
   }: {
     readonly oomPolicy?: boolean;
     readonly stopFails?: boolean;
@@ -60,11 +62,14 @@ const withFakeSystemd = <A, E>(
     readonly noBinSh?: boolean;
     readonly noScopes?: boolean;
     readonly relativePath?: boolean;
+    /** What the fake user manager answers to `busctl get-property ... Environment`. */
+    readonly managerEnvironment?: string;
+    readonly desktopLaunched?: boolean;
   } = {},
 ) =>
   Effect.gen(function* () {
     const bin = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-agent-scope-"));
-    for (const name of ["systemd-run", "systemctl", "agent", "sh"]) {
+    for (const name of ["systemd-run", "systemctl", "busctl", "agent", "sh"]) {
       NodeFS.writeFileSync(NodePath.join(bin, name), "", { mode: 0o755 });
     }
     const cgroupRoot = NodePath.join(bin, "cgroup");
@@ -86,6 +91,7 @@ const withFakeSystemd = <A, E>(
       run: ({ args }) =>
         Effect.sync(() => {
           calls.push(args);
+          if (args.includes("get-property")) return output(managerEnvironment);
           if (!oomPolicy && args.some((arg) => arg.startsWith("--property=OOMPolicy="))) {
             return output("", 1);
           }
@@ -110,11 +116,20 @@ const withFakeSystemd = <A, E>(
         }),
     });
     const fileSystem = yield* FileSystem.FileSystem;
-    const { stateDir } = yield* ServerConfig.ServerConfig;
+    const config = yield* ServerConfig.ServerConfig;
+    const { stateDir } = config;
     if (leftovers) {
       units.set(ownedAgentSlice(stateDir), { activeState: "active", result: "success" });
     }
     const scope = yield* make.pipe(
+      Effect.provideService(
+        ServerConfig.ServerConfig,
+        ServerConfig.make(
+          desktopLaunched
+            ? { ...config, mode: "desktop" as const, desktopBootstrapToken: "bootstrap-token" }
+            : config,
+        ),
+      ),
       Effect.provideService(ProviderProcesses.ProviderProcesses, { hasOtherLiveOwner: liveOwner }),
       Effect.provideService(ProcessRunner.ProcessRunner, runner),
       Effect.provideService(HostProcess.Platform, "linux"),
@@ -396,5 +411,66 @@ describe("AgentScope service", () => {
         expect(yield* scope.oomKilled("a")).toBe(false);
       }),
     ),
+  );
+
+  const managerWithSession = JSON.stringify({
+    type: "as",
+    data: [
+      "PATH=/usr/bin",
+      "DISPLAY=:0",
+      "WAYLAND_DISPLAY=wayland-1",
+      "XDG_CURRENT_DESKTOP=KDE",
+      "PAM_KWALLET5_LOGIN=hunter2",
+    ],
+  });
+
+  it.effect.each([
+    {
+      session: "a logged-in desktop",
+      managerEnvironment: managerWithSession,
+      setenv: [
+        "--setenv=DISPLAY=:0",
+        "--setenv=WAYLAND_DISPLAY=wayland-1",
+        "--setenv=XDG_CURRENT_DESKTOP=KDE",
+      ],
+    },
+    {
+      session: "nobody logged in",
+      managerEnvironment: JSON.stringify({
+        type: "as",
+        data: ["PATH=/usr/bin", "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus"],
+      }),
+      setenv: [],
+    },
+  ])("gives scoped launches only the user manager's session variables ($session)", (row) =>
+    withFakeSystemd(
+      ({ scope }) =>
+        Effect.gen(function* () {
+          const agent = yield* scope.wrap({ command: "agent", args: [], name: "t", threadId: "a" });
+          expect(agent.args.map(String).filter((arg) => arg.startsWith("--setenv="))).toEqual(
+            row.setenv,
+          );
+        }),
+      { managerEnvironment: row.managerEnvironment },
+    ),
+  );
+
+  it.effect(
+    "leaves the environment of a server the desktop app started to the session itself",
+    () =>
+      withFakeSystemd(
+        ({ scope, calls }) =>
+          Effect.gen(function* () {
+            const agent = yield* scope.wrap({
+              command: "agent",
+              args: [],
+              name: "t",
+              threadId: "a",
+            });
+            expect(calls.some((args) => args.includes("get-property"))).toBe(false);
+            expect(agent.args.map(String).filter((arg) => arg.startsWith("--setenv="))).toEqual([]);
+          }),
+        { managerEnvironment: managerWithSession, desktopLaunched: true },
+      ),
   );
 });
