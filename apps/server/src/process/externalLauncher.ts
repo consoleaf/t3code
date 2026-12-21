@@ -27,13 +27,17 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
-import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import { makeStaleWhileRevalidate } from "../environment/staleWhileRevalidate.ts";
 import * as WindowsShellOpen from "./windowsShellOpen.ts";
+import {
+  DesktopSessionEnv,
+  type DesktopSessionOverrides,
+  hasGraphicalLinuxSession,
+} from "./desktopSessionEnv.ts";
 import * as DesktopTelemetryReceiver from "../resourceTelemetry/DesktopTelemetryReceiver.ts";
 import { toHostDrivePath } from "../workspace/hostDrivePath.ts";
 import { WindowsVerbatimSpawn } from "./windowsVerbatimSpawn.ts";
@@ -62,7 +66,12 @@ interface ProcessLaunch {
   readonly args: ReadonlyArray<string>;
   readonly options: ChildProcess.CommandOptions;
   readonly waitForExit?: boolean;
+  /** Variables the process must not inherit, which `options.env` can only override. */
+  readonly unsetEnvironment?: ReadonlyArray<string> | undefined;
 }
+
+const withoutKeys = (env: NodeJS.ProcessEnv, keys: ReadonlyArray<string>): NodeJS.ProcessEnv =>
+  Object.fromEntries(Object.entries(env).filter(([key]) => !keys.includes(key)));
 
 interface TargetPathAndPosition {
   readonly path: string;
@@ -259,12 +268,6 @@ function resolveWindowsBrowserLaunch(
       stderr: "ignore",
     },
   };
-}
-
-function hasGraphicalLinuxSession(env: NodeJS.ProcessEnv): boolean {
-  return [env.DISPLAY, env.WAYLAND_DISPLAY].some(
-    (value) => value !== undefined && value.trim().length > 0,
-  );
 }
 
 function fileManagerCommandForPlatform(
@@ -503,11 +506,13 @@ const resolveBrowserLaunch = Effect.fn("externalLauncher.resolveBrowserLaunch")(
   return { launch: buildBrowserLaunch(target, platform, env), env };
 });
 
-// Editors and the file manager open on the desktop session, so a boot-started
-// server discovers and launches them with that session's display.
+// Editors and the file manager open on the desktop session: the one the user manager holds for a
+// server that outlives logins, or the server's own when the desktop app started it inside one.
 const readEditorEnv = Effect.fn("externalLauncher.readEditorEnv")(function* () {
   const env = { ...(yield* readBrowserLaunchEnv), ...(yield* readCommandLookupEnv) };
-  return hasGraphicalLinuxSession(env) ? env : { ...env, ...(yield* readGraphicalSessionEnv()) };
+  const desktopSession = yield* DesktopSessionEnv;
+  const desktop = yield* desktopSession.read;
+  return { ...withoutKeys(env, desktop.unset), ...desktop.set };
 });
 
 const resolveAvailableEditors = Effect.fn("externalLauncher.resolveAvailableEditors")(function* () {
@@ -547,7 +552,7 @@ const resolveEditorLaunch = Effect.fn("resolveEditorLaunch")(function* (
 ): Effect.fn.Return<
   EditorLaunch,
   ExternalLauncherError,
-  FileSystem.FileSystem | Path.Path | ChildProcessSpawner.ChildProcessSpawner
+  FileSystem.FileSystem | Path.Path | ChildProcessSpawner.ChildProcessSpawner | DesktopSessionEnv
 > {
   const platform = yield* HostProcess.Platform;
   const env = yield* readEditorEnv();
@@ -928,58 +933,9 @@ const launchEditor = Effect.fn("externalLauncher.launchEditor")(function* (
       }
     }
   }
-  yield* launchEditorProcess(launch);
+  const desktopSession = yield* DesktopSessionEnv;
+  yield* launchEditorProcess(launch, yield* desktopSession.read);
 });
-
-const GRAPHICAL_SESSION_ENV_KEYS: ReadonlySet<string> = new Set([
-  "DISPLAY",
-  "WAYLAND_DISPLAY",
-  "XAUTHORITY",
-]);
-
-// The user manager's environment over D-Bus. `systemctl show-environment` would
-// shell-quote values with spaces as $'...', while this JSON carries them raw.
-const decodeManagerEnvironment = Schema.decodeUnknownEffect(
-  Schema.fromJsonString(Schema.Struct({ data: Schema.Array(Schema.String) })),
-);
-
-// Boot services miss the desktop environment imported later into the systemd user manager.
-const readGraphicalSessionEnv = Effect.fn("externalLauncher.readGraphicalSessionEnv")(
-  function* () {
-    const hostEnv = yield* HostProcess.Environment;
-    if ((yield* HostProcess.Platform) !== "linux" || hasGraphicalLinuxSession(hostEnv)) {
-      return {};
-    }
-    const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-    const output = yield* spawner.string(
-      ChildProcess.make(
-        "busctl",
-        [
-          "--user",
-          "--json=short",
-          "get-property",
-          "org.freedesktop.systemd1",
-          "/org/freedesktop/systemd1",
-          "org.freedesktop.systemd1.Manager",
-          "Environment",
-        ],
-        { stdin: "ignore", stderr: "ignore" },
-      ),
-    );
-    const { data } = yield* decodeManagerEnvironment(output);
-    return Object.fromEntries(
-      data.flatMap((line) => {
-        const separator = line.indexOf("=");
-        const key = line.slice(0, separator);
-        return separator > 0 && GRAPHICAL_SESSION_ENV_KEYS.has(key)
-          ? [[key, line.slice(separator + 1)]]
-          : [];
-      }),
-    );
-  },
-  Effect.timeout("2 seconds"),
-  Effect.orElseSucceed((): NodeJS.ProcessEnv => ({})),
-);
 
 const launchProcess = Effect.fn("externalLauncher.launchProcess")(function* (
   launch: ProcessLaunch,
@@ -988,9 +944,10 @@ const launchProcess = Effect.fn("externalLauncher.launchProcess")(function* (
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   // Inherited ELECTRON_RUN_AS_NODE would make Electron apps opened by this launcher run as Node and exit.
   const { ELECTRON_RUN_AS_NODE: _runAsNode, ...env } = yield* HostProcess.Environment;
+  const inherited = stripAppImageRuntimeEnv(withoutKeys(env, launch.unsetEnvironment ?? []));
   const command = ChildProcess.make(launch.command, launch.args, {
     ...launch.options,
-    env: { ...stripAppImageRuntimeEnv(env), ...launch.options.env },
+    env: { ...inherited, ...launch.options.env },
     extendEnv: false,
   });
 
@@ -1049,6 +1006,7 @@ const launchBrowser = Effect.fn("externalLauncher.launchBrowser")(function* (
 
 const launchEditorProcess = Effect.fn("externalLauncher.launchEditorProcess")(function* (
   launch: EditorLaunch,
+  desktop: DesktopSessionOverrides,
 ): Effect.fn.Return<
   void,
   ExternalLauncherError,
@@ -1071,10 +1029,11 @@ const launchEditorProcess = Effect.fn("externalLauncher.launchEditorProcess")(fu
       command: spawnCommand.command,
       args: spawnCommand.args,
       waitForExit: launch.waitForExit ?? false,
+      unsetEnvironment: desktop.unset,
       options: {
         detached: launch.detached ?? true,
         shell: spawnCommand.shell,
-        env: yield* readGraphicalSessionEnv(),
+        env: desktop.set,
         stdin: "ignore",
         stdout: "ignore",
         stderr: "ignore",
@@ -1096,13 +1055,15 @@ export const make = Effect.gen(function* () {
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const desktopSession = yield* DesktopSessionEnv;
 
   const provideCommandResolutionServices = <A, E, R>(
-    effect: Effect.Effect<A, E, R | FileSystem.FileSystem | Path.Path>,
+    effect: Effect.Effect<A, E, R | FileSystem.FileSystem | Path.Path | DesktopSessionEnv>,
   ) =>
     effect.pipe(
       Effect.provideService(FileSystem.FileSystem, fileSystem),
       Effect.provideService(Path.Path, path),
+      Effect.provideService(DesktopSessionEnv, desktopSession),
     );
 
   const cachedAvailableEditors = yield* makeStaleWhileRevalidate(
