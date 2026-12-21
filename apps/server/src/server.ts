@@ -52,6 +52,7 @@ import { pointServicePathAtRuntime, resolveLauncherPath } from "./cloud/pinnedRu
 import { fixPath } from "./os-jank.ts";
 import * as Ws from "./ws.ts";
 import * as AgentScopeLive from "./process/agentScope.ts";
+import * as DesktopSessionEnv from "./process/desktopSessionEnv.ts";
 import * as ExternalLauncher from "./process/externalLauncher.ts";
 import * as AsarSafeFileSystem from "./AsarSafeFileSystem.ts";
 import * as ProcessLauncher from "./process/ProcessLauncher.ts";
@@ -1454,7 +1455,11 @@ const layerMakeServer = Layer.unwrap(
       Layer.provide(Layer.succeed(HostProcess.InvokedAs, invokedAs)),
     );
   }),
-).pipe(Layer.provide(ProcessRunner.layer));
+).pipe(
+  Layer.provide(ProcessRunner.layer),
+  // Agent scopes and editor launches read the desktop session through this one reader.
+  Layer.provide(DesktopSessionEnv.layer),
+);
 
 export const runServer = Layer.launch(
   // For the layers above whose spawner requirement is not met by one of them.

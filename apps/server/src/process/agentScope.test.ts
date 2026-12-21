@@ -19,6 +19,7 @@ import { makeCodexAppServerSpawnCommand } from "../orchestration-v2/Adapters/Cod
 import * as ProcessRunner from "../processRunner.ts";
 import * as ProviderProcesses from "./providerProcesses.ts";
 import { make, ownedAgentSlice } from "./agentScope.ts";
+import * as DesktopSessionEnv from "./desktopSessionEnv.ts";
 
 const GiB = 1024 ** 3;
 const memory = vi.hoisted(() => ({ total: 16 * 1024 ** 3, swapKb: 2 * 1024 ** 2 }));
@@ -52,7 +53,8 @@ const withFakeSystemd = <A, E>(
     noBinSh = false,
     noScopes = false,
     relativePath = false,
-    managerEnvironment = "",
+    managerEnvironments = [],
+    inheritedSession = {},
     desktopLaunched = false,
   }: {
     readonly oomPolicy?: boolean;
@@ -62,8 +64,11 @@ const withFakeSystemd = <A, E>(
     readonly noBinSh?: boolean;
     readonly noScopes?: boolean;
     readonly relativePath?: boolean;
-    /** What the fake user manager answers to `busctl get-property ... Environment`. */
-    readonly managerEnvironment?: string;
+    /** What the fake user manager answers to `busctl get-property ... Environment`: the first
+     * entry when the server starts, then one per launch, the last one repeating. */
+    readonly managerEnvironments?: ReadonlyArray<string>;
+    /** Session variables the server itself started with, from the login it was started in. */
+    readonly inheritedSession?: NodeJS.ProcessEnv;
     readonly desktopLaunched?: boolean;
   } = {},
 ) =>
@@ -77,6 +82,7 @@ const withFakeSystemd = <A, E>(
     const units = new Map<string, FakeUnit>();
     const calls: Array<ReadonlyArray<string>> = [];
     const failingVerbs = new Set<string>();
+    const managerAnswers = [...managerEnvironments];
     const output = (stdout: string, code = 0): ProcessRunner.ProcessRunOutput => ({
       stdout,
       stderr: "",
@@ -91,7 +97,10 @@ const withFakeSystemd = <A, E>(
       run: ({ args }) =>
         Effect.sync(() => {
           calls.push(args);
-          if (args.includes("get-property")) return output(managerEnvironment);
+          if (args.includes("get-property")) {
+            const answer = managerAnswers.length > 1 ? managerAnswers.shift() : managerAnswers[0];
+            return output(answer ?? "");
+          }
           if (!oomPolicy && args.some((arg) => arg.startsWith("--property=OOMPolicy="))) {
             return output("", 1);
           }
@@ -121,22 +130,27 @@ const withFakeSystemd = <A, E>(
     if (leftovers) {
       units.set(ownedAgentSlice(stateDir), { activeState: "active", result: "success" });
     }
+    const hostEnvironment = noScopes
+      ? { PATH: searchPath }
+      : { PATH: searchPath, XDG_RUNTIME_DIR: "/run/user/1", ...inheritedSession };
+    const serverConfig = ServerConfig.make(
+      desktopLaunched
+        ? { ...config, mode: "desktop" as const, desktopBootstrapToken: "bootstrap-token" }
+        : config,
+    );
+    const desktopSession = yield* DesktopSessionEnv.make.pipe(
+      Effect.provideService(ProcessRunner.ProcessRunner, runner),
+      Effect.provideService(HostProcess.Platform, "linux"),
+      Effect.provideService(HostProcess.Environment, hostEnvironment),
+      Effect.provideService(ServerConfig.ServerConfig, serverConfig),
+    );
     const scope = yield* make.pipe(
-      Effect.provideService(
-        ServerConfig.ServerConfig,
-        ServerConfig.make(
-          desktopLaunched
-            ? { ...config, mode: "desktop" as const, desktopBootstrapToken: "bootstrap-token" }
-            : config,
-        ),
-      ),
+      Effect.provideService(DesktopSessionEnv.DesktopSessionEnv, desktopSession),
+      Effect.provideService(ServerConfig.ServerConfig, serverConfig),
       Effect.provideService(ProviderProcesses.ProviderProcesses, { hasOtherLiveOwner: liveOwner }),
       Effect.provideService(ProcessRunner.ProcessRunner, runner),
       Effect.provideService(HostProcess.Platform, "linux"),
-      Effect.provideService(
-        HostProcess.Environment,
-        noScopes ? { PATH: searchPath } : { PATH: searchPath, XDG_RUNTIME_DIR: "/run/user/1" },
-      ),
+      Effect.provideService(HostProcess.Environment, hostEnvironment),
       Effect.provideService(FileSystem.FileSystem, {
         ...fileSystem,
         exists: (path) =>
@@ -413,46 +427,105 @@ describe("AgentScope service", () => {
     ),
   );
 
-  const managerWithSession = JSON.stringify({
-    type: "as",
-    data: [
-      "PATH=/usr/bin",
-      "DISPLAY=:0",
-      "WAYLAND_DISPLAY=wayland-1",
-      "XDG_CURRENT_DESKTOP=KDE",
-      "PAM_KWALLET5_LOGIN=hunter2",
-    ],
+  const managerEnvironment = (data: ReadonlyArray<string>) => JSON.stringify({ type: "as", data });
+  const managerWithSession = managerEnvironment([
+    "PATH=/usr/bin",
+    "DISPLAY=:0",
+    "WAYLAND_DISPLAY=wayland-1",
+    "XDG_CURRENT_DESKTOP=KDE",
+    "PAM_KWALLET5_LOGIN=hunter2",
+  ]);
+  const managerWithoutDisplay = managerEnvironment([
+    "PATH=/usr/bin",
+    "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus",
+  ]);
+  const launchAgent = (scope: Effect.Success<typeof make>) =>
+    scope.wrap({ command: "agent", args: [], name: "t", threadId: "a" });
+  const sessionArgsOf = (launch: Pick<ChildProcess.StandardCommand, "args">) => ({
+    setenv: launch.args.map(String).filter((arg) => arg.startsWith("--setenv=")),
+    // The script after `-c` unsets what the agent must not inherit; no line means nothing to unset.
+    unset: /(?:^|\n)unset (.+)\n/.exec(String(launch.args[1]))?.[1] ?? "",
   });
 
   it.effect.each([
     {
       session: "a logged-in desktop",
-      managerEnvironment: managerWithSession,
-      setenv: [
-        "--setenv=DISPLAY=:0",
-        "--setenv=WAYLAND_DISPLAY=wayland-1",
-        "--setenv=XDG_CURRENT_DESKTOP=KDE",
-      ],
+      managerEnvironments: [managerWithSession],
+      expected: {
+        setenv: [
+          "--setenv=DISPLAY=:0",
+          "--setenv=WAYLAND_DISPLAY=wayland-1",
+          "--setenv=XDG_CURRENT_DESKTOP=KDE",
+        ],
+        unset: "",
+      },
     },
     {
       session: "nobody logged in",
-      managerEnvironment: JSON.stringify({
-        type: "as",
-        data: ["PATH=/usr/bin", "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus"],
-      }),
-      setenv: [],
+      managerEnvironments: [managerWithoutDisplay],
+      expected: { setenv: [], unset: "" },
+    },
+    {
+      session: "a manager that answers garbage",
+      managerEnvironments: ["not json"],
+      expected: { setenv: [], unset: "" },
     },
   ])("gives scoped launches only the user manager's session variables ($session)", (row) =>
     withFakeSystemd(
       ({ scope }) =>
         Effect.gen(function* () {
-          const agent = yield* scope.wrap({ command: "agent", args: [], name: "t", threadId: "a" });
-          expect(agent.args.map(String).filter((arg) => arg.startsWith("--setenv="))).toEqual(
-            row.setenv,
-          );
+          expect(sessionArgsOf(yield* launchAgent(scope))).toEqual(row.expected);
         }),
-      { managerEnvironment: row.managerEnvironment },
+      { managerEnvironments: row.managerEnvironments },
     ),
+  );
+
+  it.effect.each([
+    {
+      ended: "a logout",
+      inheritedSession: { DISPLAY: ":1", WAYLAND_DISPLAY: "wayland-1" },
+      managerEnvironments: [
+        managerEnvironment(["DISPLAY=:1", "WAYLAND_DISPLAY=wayland-1"]),
+        managerWithoutDisplay,
+      ],
+      expected: { setenv: [], unset: "'DISPLAY' 'WAYLAND_DISPLAY'" },
+    },
+    {
+      ended: "a Wayland login replaced by an X11 one",
+      inheritedSession: {
+        DISPLAY: ":1",
+        WAYLAND_DISPLAY: "wayland-1",
+        XAUTHORITY: "/run/user/1000/xauth_old",
+      },
+      managerEnvironments: [
+        managerEnvironment([
+          "DISPLAY=:1",
+          "WAYLAND_DISPLAY=wayland-1",
+          "XAUTHORITY=/run/user/1000/xauth_old",
+        ]),
+        managerEnvironment(["DISPLAY=:0", "XAUTHORITY=/run/user/1000/xauth_new"]),
+      ],
+      expected: {
+        setenv: ["--setenv=DISPLAY=:0", "--setenv=XAUTHORITY=/run/user/1000/xauth_new"],
+        unset: "'WAYLAND_DISPLAY'",
+      },
+    },
+    {
+      ended: "nothing, on a desktop that never published its session",
+      inheritedSession: { DISPLAY: ":0" },
+      managerEnvironments: [managerWithoutDisplay],
+      expected: { setenv: [], unset: "" },
+    },
+  ])(
+    "withholds what the server inherited from a session the user manager no longer holds ($ended)",
+    (row) =>
+      withFakeSystemd(
+        ({ scope }) =>
+          Effect.gen(function* () {
+            expect(sessionArgsOf(yield* launchAgent(scope))).toEqual(row.expected);
+          }),
+        { inheritedSession: row.inheritedSession, managerEnvironments: row.managerEnvironments },
+      ),
   );
 
   it.effect(
@@ -461,16 +534,11 @@ describe("AgentScope service", () => {
       withFakeSystemd(
         ({ scope, calls }) =>
           Effect.gen(function* () {
-            const agent = yield* scope.wrap({
-              command: "agent",
-              args: [],
-              name: "t",
-              threadId: "a",
-            });
+            expect(sessionArgsOf(yield* launchAgent(scope))).toEqual({ setenv: [], unset: "" });
+            // Not even when the server starts: its children inherit a live session as it is.
             expect(calls.some((args) => args.includes("get-property"))).toBe(false);
-            expect(agent.args.map(String).filter((arg) => arg.startsWith("--setenv="))).toEqual([]);
           }),
-        { managerEnvironment: managerWithSession, desktopLaunched: true },
+        { managerEnvironments: [managerWithSession], desktopLaunched: true },
       ),
   );
 });
