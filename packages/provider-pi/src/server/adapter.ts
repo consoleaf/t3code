@@ -2220,6 +2220,20 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           leafCursorStale = true;
           return null;
         }
+        // A leaf outside its page is a rewind target, an append that raced the page, or the previous leaf
+        // itself: a since page never carries its own anchor, so a turn that appended nothing answers with
+        // the same leaf. Only a whole tree that still reaches the old leaf from a new leaf (or lacks the
+        // leaf entirely) tells a torn page from a rewind.
+        if (
+          listing.leafId !== null &&
+          listing.leafId !== previousLeaf &&
+          !listing.entries.has(listing.leafId) &&
+          (!tree.entries.has(listing.leafId) ||
+            walkPiBranch(tree.entries, listing.leafId, previousLeaf)?.reachedStop === true)
+        ) {
+          leafCursorStale = true;
+          return null;
+        }
         lastKnownLeaf = listing.leafId;
         leafCursorStale = false;
         const turnStartEntryId = turnWalk.userEntryIds.at(-1);
