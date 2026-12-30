@@ -19,6 +19,7 @@ import * as Semaphore from "effect/Semaphore";
 
 import * as ServerConfig from "../config.ts";
 import * as ProcessRunner from "../processRunner.ts";
+import { DesktopSessionEnv, type DesktopSessionOverrides } from "./desktopSessionEnv.ts";
 import * as ProviderProcesses from "./providerProcesses.ts";
 import { windowsKillJob } from "./windowsJob.ts";
 
@@ -135,7 +136,10 @@ export const make = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const hostEnvironment = yield* HostProcess.Environment;
-  const { stateDir } = yield* ServerConfig.ServerConfig;
+  const config = yield* ServerConfig.ServerConfig;
+  const { stateDir } = config;
+  const desktopLaunched = ServerConfig.isDesktopLaunched(config);
+  const desktopSession = yield* DesktopSessionEnv;
   const { hasOtherLiveOwner } = yield* ProviderProcesses.ProviderProcesses;
   const ownedSlice = ownedAgentSlice(stateDir);
   const layerScope = yield* Effect.scope;
@@ -160,6 +164,8 @@ export const make = Effect.gen(function* () {
 
   const run = (command: string, args: ReadonlyArray<string>) =>
     runner.run({ command, args, timeout: "5 seconds" }).pipe(Effect.option);
+
+  const noDesktopSession: DesktopSessionOverrides = { set: {}, unset: [] };
 
   const readCgroupFile = (controlGroup: string, file: string) =>
     fileSystem
@@ -534,6 +540,10 @@ export const make = Effect.gen(function* () {
       const owned = threadId !== undefined && !continuing;
       if (threadId !== undefined)
         yield* track(scope.systemctl, threadId, owned ? unit : undefined, shared === true);
+      // A server the desktop app started runs inside the login session already. Any other, such
+      // as a user service, gives its children the session the user manager holds now, and withholds
+      // what it inherited from a session that ended.
+      const desktop = desktopLaunched ? noDesktopSession : yield* desktopSession.read;
       const systemdScope: AgentSystemdScope = {
         systemdRun: scope.systemdRun,
         runtimeDir: scope.runtimeDir,
@@ -543,11 +553,13 @@ export const make = Effect.gen(function* () {
         // unload the unit even when it fails.
         options: [
           ...SCOPE_OPTIONS,
+          ...Object.entries(desktop.set).map(([key, value]) => `--setenv=${key}=${value}`),
           ...(scope.supportsOomPolicy
             ? [`--property=OOMPolicy=${continuing ? "continue" : "stop"}`]
             : []),
           ...(owned ? [] : ["--collect"]),
         ],
+        unsetEnvironment: desktop.unset,
       };
       return {
         ...agentScopeCommand({ command: anchor(resolved), args, scope: systemdScope, shell }),

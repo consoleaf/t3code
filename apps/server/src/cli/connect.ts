@@ -30,6 +30,7 @@ import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as ManagedLimits from "../policy/managedLimits.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
+import * as DesktopSessionEnv from "../process/desktopSessionEnv.ts";
 import * as BootService from "../cloud/bootService.ts";
 import * as CliState from "../cloud/CliState.ts";
 import * as CliTokenManager from "../cloud/CliTokenManager.ts";
@@ -556,7 +557,7 @@ export const runCloudCommand = Effect.fn("cloud.cli.run_cloud_command")(function
     ServerSecretStore.layer,
     CliTokenManager.layer.pipe(
       Layer.provide(ServerSecretStore.layer),
-      Layer.provide(ExternalLauncher.layer),
+      Layer.provide(ExternalLauncher.layer.pipe(Layer.provide(DesktopSessionEnv.layer))),
     ),
     RelayClient.layerCloudflared({ baseDir: config.baseDir }),
     EnvironmentAuth.layerRuntime,

@@ -94,14 +94,19 @@ export const RAISE_OOM_SCORE_LINE = `{ echo ${AGENT_OOM_SCORE_ADJ} >/proc/self/o
 
 const LAUNCH_SCRIPT = [RAISE_OOM_SCORE_LINE, 'exec "$@"'].join("\n");
 
-// systemd-run needs XDG_RUNTIME_DIR to reach this user's manager.
-const SCOPED_LAUNCH_SCRIPT = [
-  RAISE_OOM_SCORE_LINE,
-  ': "${XDG_RUNTIME_DIR:=$1}"',
-  "export XDG_RUNTIME_DIR",
-  "shift",
-  'exec "$@"',
-].join("\n");
+// systemd-run needs XDG_RUNTIME_DIR to reach this user's manager. Its --setenv only sets, so a
+// variable the agent must not inherit leaves through this shell instead.
+const scopedLaunchScript = (unsetEnvironment: ReadonlyArray<string>) =>
+  [
+    RAISE_OOM_SCORE_LINE,
+    ': "${XDG_RUNTIME_DIR:=$1}"',
+    "export XDG_RUNTIME_DIR",
+    "shift",
+    ...(unsetEnvironment.length === 0
+      ? []
+      : [`unset ${unsetEnvironment.map((name) => `'${name}'`).join(" ")}`]),
+    'exec "$@"',
+  ].join("\n");
 
 export interface AgentSystemdScope {
   readonly systemdRun: string;
@@ -109,6 +114,8 @@ export interface AgentSystemdScope {
   readonly unit: string;
   readonly runtimeDir: string;
   readonly options: ReadonlyArray<string>;
+  /** Variables the agent must not inherit from the server, such as the display of a session that ended. */
+  readonly unsetEnvironment?: ReadonlyArray<string> | undefined;
 }
 
 const DEFAULT_SHELL = "/bin/sh";
@@ -138,7 +145,7 @@ export function agentScopeCommand(input: {
     command: shell,
     args: [
       "-c",
-      SCOPED_LAUNCH_SCRIPT,
+      scopedLaunchScript(scope.unsetEnvironment ?? []),
       "t3-agent",
       scope.runtimeDir,
       scope.systemdRun,

@@ -44,4 +44,46 @@ describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")("agentScopeComm
       NodeFS.rmSync(directory, { recursive: true, force: true });
     }
   });
+
+  it("unsets the variables the scope excludes before it execs the command", () => {
+    const scope = {
+      systemdRun: "/usr/bin/systemd-run",
+      slice: "app.slice",
+      unit: "t3code-agent.scope",
+      runtimeDir: "/run/user/1000",
+      options: [],
+    };
+    const scriptOf = (unsetEnvironment?: ReadonlyArray<string>) =>
+      String(
+        agentScopeCommand({
+          command: "agent",
+          args: [],
+          scope: { ...scope, unsetEnvironment },
+        }).args[1],
+      );
+    expect(scriptOf()).not.toContain("unset ");
+
+    const script = scriptOf(["DISPLAY", "WAYLAND_DISPLAY"]);
+    const lines = script.split("\n");
+    expect(lines.indexOf("shift")).toBeLessThan(lines.indexOf("unset 'DISPLAY' 'WAYLAND_DISPLAY'"));
+    expect(lines.at(-1)).toBe('exec "$@"');
+    // Stand-ins for systemd-run and the agent: the launch script itself is what runs here.
+    const child = NodeChildProcess.spawnSync(
+      "/bin/sh",
+      [
+        "-c",
+        script,
+        "t3-agent",
+        scope.runtimeDir,
+        "/bin/sh",
+        "-c",
+        'printf "%s\\n" "${DISPLAY-unset}" "${WAYLAND_DISPLAY-unset}" "$KEEP"',
+      ],
+      {
+        encoding: "utf8",
+        env: { PATH: process.env.PATH, DISPLAY: ":0", WAYLAND_DISPLAY: "w", KEEP: "yes" },
+      },
+    );
+    expect(child.stdout.trimEnd().split("\n")).toEqual(["unset", "unset", "yes"]);
+  });
 });

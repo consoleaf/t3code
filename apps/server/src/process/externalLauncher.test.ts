@@ -20,6 +20,7 @@ import { resolveEditorCommand } from "@t3tools/shared/editor";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { SpawnExecutableResolution } from "@t3tools/shared/shell";
 import * as ExternalLauncher from "./externalLauncher.ts";
+import { DesktopSessionEnv, type DesktopSessionOverrides } from "./desktopSessionEnv.ts";
 import * as DesktopTelemetryReceiver from "../resourceTelemetry/DesktopTelemetryReceiver.ts";
 import { WindowsVerbatimSpawn } from "./windowsVerbatimSpawn.ts";
 import * as WindowsShellOpen from "./windowsShellOpen.ts";
@@ -61,6 +62,8 @@ function makeMockDetachedHandle(input: MockSpawnResult & { readonly onUnref?: ()
   });
 }
 
+const noDesktopSession: DesktopSessionOverrides = { set: {}, unset: [] };
+
 const layerTest = (input: {
   readonly platform: NodeJS.Platform;
   readonly env?: Record<string, string>;
@@ -70,6 +73,8 @@ const layerTest = (input: {
   readonly onUnref?: () => void;
   readonly spawnResult?: (command: ChildProcess.StandardCommand) => MockSpawnResult | undefined;
   readonly existingPaths?: ReadonlyArray<string>;
+  /** What the server's desktop session reader would answer for a launch. */
+  readonly desktopSession?: DesktopSessionOverrides;
   readonly revealInDesktopApp?: (path: string) => boolean;
   readonly openFolder?: (path: string) => WindowsShellOpen.WindowsFolderOpenResult;
 }) => {
@@ -98,6 +103,9 @@ const layerTest = (input: {
         Layer.mergeAll(
           NodeServices.layer,
           layerSpawner,
+          Layer.succeed(DesktopSessionEnv, {
+            read: Effect.succeed(input.desktopSession ?? noDesktopSession),
+          }),
           input.path ? Layer.succeed(Path.Path, input.path) : Layer.empty,
           input.revealInDesktopApp
             ? DesktopTelemetryReceiver.layerTest({
@@ -443,7 +451,7 @@ it.effect.skipIf(windowsHost)(
 
 // Windows drive letters cannot resolve the POSIX editor stub.
 it.effect.skipIf(windowsHost)(
-  "a Linux editor launch without a display takes the desktop session's display from the systemd user manager",
+  "a Linux editor launch takes the desktop session's variables and loses those of a session that ended",
   () =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
@@ -453,7 +461,7 @@ it.effect.skipIf(windowsHost)(
       yield* fileSystem.writeFileString(codiumPath, "#!/bin/sh\n");
       yield* fileSystem.chmod(codiumPath, 0o755);
 
-      const launchEnv = (sessionManager: MockSpawnResult) =>
+      const launchEnvs = (desktopSession: DesktopSessionOverrides, env: Record<string, string>) =>
         Effect.gen(function* () {
           const spawned: ChildProcess.StandardCommand[] = [];
           yield* Effect.gen(function* () {
@@ -464,53 +472,64 @@ it.effect.skipIf(windowsHost)(
             Effect.provide(
               layerTest({
                 platform: "linux",
-                env: { PATH: binDir },
+                env,
                 onSpawn: (command) => spawned.push(command),
-                spawnResult: (command) =>
-                  command.command === "busctl" ? sessionManager : undefined,
+                desktopSession,
               }),
             ),
-            Effect.provideService(HostProcess.Environment, { PATH: binDir }),
+            Effect.provideService(HostProcess.Environment, env),
           );
-          // Only editors borrow the session display; a browser must not open on that screen.
-          assert.deepEqual(spawned.find((command) => command.command === "xdg-open")?.options.env, {
-            PATH: binDir,
-          });
-          return spawned.find((command) => command.command === "codium")?.options.env;
+          const envOf = (name: string) =>
+            spawned.find((command) => command.command === name)?.options.env;
+          return { editor: envOf("codium"), browser: envOf("xdg-open") };
         });
 
-      assert.deepEqual(
-        yield* launchEnv({
-          stdout: JSON.stringify({
-            type: "as",
-            data: [
-              "DISPLAY=:0",
-              "HOME=/home/user",
-              "WAYLAND_DISPLAY=wayland-1",
-              "XAUTHORITY=/home/user/auth files/cookie",
-            ],
-          }),
-        }),
+      // A server that started before any login has no session of its own: the editor takes the
+      // manager's, each value raw rather than quoted the way `systemctl show-environment` prints.
+      const signedIn = yield* launchEnvs(
         {
-          PATH: binDir,
-          DISPLAY: ":0",
-          WAYLAND_DISPLAY: "wayland-1",
-          // Raw, not the $'...' quoting `systemctl show-environment` would print.
-          XAUTHORITY: "/home/user/auth files/cookie",
+          set: {
+            DISPLAY: ":0",
+            WAYLAND_DISPLAY: "wayland-1",
+            XAUTHORITY: "/home/user/auth files/cookie",
+            XDG_CONFIG_DIRS: "/home/user/.config/kdedefaults:/etc/xdg",
+          },
+          unset: [],
         },
-      );
-      assert.deepEqual(yield* launchEnv({ stdout: "invalid JSON" }), { PATH: binDir });
-      assert.deepEqual(yield* launchEnv({ stdout: '{"data":[42]}' }), { PATH: binDir });
-      assert.deepEqual(
-        yield* launchEnv({
-          spawnError: PlatformError.systemError({
-            _tag: "NotFound",
-            module: "ChildProcess",
-            method: "spawn",
-          }),
-        }),
         { PATH: binDir },
       );
+      assert.deepEqual(signedIn.editor, {
+        PATH: binDir,
+        DISPLAY: ":0",
+        WAYLAND_DISPLAY: "wayland-1",
+        XAUTHORITY: "/home/user/auth files/cookie",
+        XDG_CONFIG_DIRS: "/home/user/.config/kdedefaults:/etc/xdg",
+      });
+      // Only editors borrow the session display; a browser must not open on that screen.
+      assert.deepEqual(signedIn.browser, { PATH: binDir });
+
+      // A server that started inside a Wayland login still carries it once an X11 login replaces
+      // that session: the editor takes the new one and loses the display that ended.
+      const switched = yield* launchEnvs(
+        {
+          set: { DISPLAY: ":0", XAUTHORITY: "/run/user/1000/xauth_new" },
+          unset: ["WAYLAND_DISPLAY"],
+        },
+        {
+          PATH: binDir,
+          DISPLAY: ":1",
+          WAYLAND_DISPLAY: "wayland-1",
+          XAUTHORITY: "/run/user/1000/xauth_old",
+        },
+      );
+      assert.deepEqual(switched.editor, {
+        PATH: binDir,
+        DISPLAY: ":0",
+        XAUTHORITY: "/run/user/1000/xauth_new",
+      });
+      assert.deepEqual((yield* launchEnvs(noDesktopSession, { PATH: binDir })).editor, {
+        PATH: binDir,
+      });
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
@@ -1088,6 +1107,9 @@ it.effect(
               ),
           }),
           Path.layer,
+          Layer.succeed(DesktopSessionEnv, {
+            read: Effect.succeed(noDesktopSession),
+          }),
           Layer.succeed(
             ChildProcessSpawner.ChildProcessSpawner,
             ChildProcessSpawner.make(() => Effect.sync(() => makeMockDetachedHandle())),
