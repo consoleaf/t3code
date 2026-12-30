@@ -16,6 +16,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as References from "effect/References";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
@@ -68,15 +69,39 @@ const layer = Layer.mergeAll(
   Layer.succeed(OpenCodeRuntime.OpenCodeRuntime, openCode2Runtime),
 ).pipe(Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)));
 
+// Usage reads look for coding-plan keys in the host's OpenCode sign-in and environment.
+const isolatedHost = Effect.gen(function* () {
+  const fileSystem = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const home = yield* fileSystem.makeTempDirectoryScoped({ prefix: "opencode-driver-home-" });
+  const dataHome = path.join(home, ".local", "share");
+  const variable = (name: string, value = "") => ({ name, sensitive: false, value });
+  return {
+    dataHome,
+    environment: [
+      variable("HOME", home),
+      variable("XDG_DATA_HOME", dataHome),
+      variable("OPENCODE_AUTH_CONTENT"),
+      variable("ZAI_API_KEY"),
+      variable("ZAI_CODING_PLAN_API_KEY"),
+      variable("KIMI_API_KEY"),
+      variable("KIMI_CODE_API_KEY"),
+    ],
+  };
+});
+
 const create = (config: Partial<OpenCodeSettings>, http: HttpClient.HttpClient, enabled = true) =>
-  OpenCodeDriver.create({
-    instanceId: ProviderInstanceId.make("opencode-test"),
-    displayName: undefined,
-    environment: [],
-    enabled,
-    usageAccess: Effect.succeed(true),
-    config: { ...OpenCodeDriver.defaultConfig(), ...config },
-  }).pipe(Effect.provideService(HttpClient.HttpClient, http));
+  Effect.gen(function* () {
+    const { environment } = yield* isolatedHost;
+    return yield* OpenCodeDriver.create({
+      instanceId: ProviderInstanceId.make("opencode-test"),
+      displayName: undefined,
+      environment,
+      enabled,
+      usageAccess: Effect.succeed(true),
+      config: { ...OpenCodeDriver.defaultConfig(), ...config },
+    }).pipe(Effect.provideService(HttpClient.HttpClient, http));
+  });
 
 const noHttp = HttpClient.make(() => Effect.die("A local binary must not be probed over HTTP"));
 
@@ -478,6 +503,7 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
           usageAccess: Effect.succeed(usageAccess),
           displayName: undefined,
           environment: [
+            ...(yield* isolatedHost).environment,
             {
               name: "OPENCODE_AUTH_CONTENT",
               sensitive: true,
@@ -513,6 +539,139 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
         );
         assert.strictEqual(goUsageReads, 1);
       }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
+  );
+
+  it.effect("merges Z.ai and Kimi coding plan windows with the OpenCode 2 Go limits", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const host = yield* isolatedHost;
+      // The sign-in file answers for Z.ai and the environment for Kimi.
+      yield* fileSystem.makeDirectory(path.join(host.dataHome, "opencode"), { recursive: true });
+      yield* fileSystem.writeFileString(
+        path.join(host.dataHome, "opencode", "auth.json"),
+        JSON.stringify({ "zai-coding-plan": { type: "api", key: "test-zai-key" } }),
+      );
+      const meter = { percent: 12, limited: false, resetsAt: Date.parse("2026-12-07T00:00:00Z") };
+      const usageStarted = yield* Deferred.make<void>();
+      const zaiReads: Array<string | undefined> = [];
+      const kimiReads: Array<string | undefined> = [];
+      const server = HttpClient.make((request) => {
+        const url = new URL(request.url);
+        const json = (body: unknown) =>
+          Effect.succeed(HttpClientResponse.fromWeb(request, Response.json(body)));
+        if (url.origin === "https://api.z.ai") {
+          zaiReads.push(request.headers.authorization);
+          return json({
+            success: true,
+            data: {
+              limits: [
+                {
+                  type: "TOKENS_LIMIT",
+                  unit: 3,
+                  percentage: 40,
+                  nextResetTime: Date.parse("2026-12-07T05:00:00Z"),
+                },
+                {
+                  type: "TOKENS_LIMIT",
+                  unit: 6,
+                  percentage: 10,
+                  nextResetTime: Date.parse("2026-12-14T00:00:00Z"),
+                },
+              ],
+            },
+          });
+        }
+        if (url.origin === "https://api.kimi.com") {
+          kimiReads.push(request.headers.authorization);
+          return json({
+            limits: [
+              {
+                window: { duration: 5, timeUnit: "TIME_UNIT_HOUR" },
+                detail: { limit: 1000, remaining: 400, resetTime: "2026-12-07T05:00:00Z" },
+              },
+            ],
+            usages: { limit_7d: { used_ratio: 0.25, reset_time: "2026-12-14T00:00:00Z" } },
+          });
+        }
+        if (url.pathname === "/api/experimental/usage/limits") {
+          const response = HttpClientResponse.fromWeb(
+            request,
+            Response.json({
+              location: { directory: "/work" },
+              data: {
+                workspace: {
+                  id: "ws_plans",
+                  name: "Workspace",
+                  usageURL: "https://opencode.ai/console",
+                },
+                go: { rolling: meter, weekly: meter, monthly: meter },
+                budgets: [],
+              },
+            }),
+          );
+          return Deferred.succeed(usageStarted, undefined).pipe(Effect.as(response));
+        }
+        const body =
+          url.pathname === "/api/info"
+            ? JSON.parse(OPENCODE_2_RESPONSES["/api/info"].body)
+            : { location: { directory: "/work" }, data: [] };
+        return json(body);
+      });
+      const runtime = {
+        ...openCode2Runtime,
+        startOpenCodeServerProcess: ({
+          verify,
+        }: Parameters<
+          OpenCodeRuntime.OpenCodeRuntime["Service"]["startOpenCodeServerProcess"]
+        >[0]) =>
+          Effect.gen(function* () {
+            const url = "http://127.0.0.1:4096";
+            const version = verify ? yield* verify(url) : "2.0.18";
+            return { url, version, isRunning: Effect.succeed(true), exitCode: Effect.never };
+          }),
+      };
+      const instance = yield* OpenCodeDriver.create({
+        instanceId: ProviderInstanceId.make("opencode-coding-plans"),
+        usageAccess: Effect.succeed(true),
+        displayName: undefined,
+        // Entries apply in order, so this key replaces the blank one before it.
+        environment: [
+          ...host.environment,
+          { name: "KIMI_API_KEY", sensitive: true, value: "test-kimi-key" },
+        ],
+        enabled: true,
+        config: OpenCodeDriver.defaultConfig(),
+      }).pipe(
+        Effect.provide(TestProviderHost.layer()),
+        Effect.provideService(HttpClient.HttpClient, server),
+        Effect.provideService(OpenCodeRuntime.OpenCodeRuntime, runtime),
+      );
+      const initial = yield* instance.snapshot.streamChanges.pipe(
+        Stream.filter((entry) => entry.usageLimits !== undefined),
+        Stream.take(1),
+        Stream.runCollect,
+        Effect.forkChild,
+      );
+      yield* Deferred.await(usageStarted);
+      yield* TestClock.adjust("5 seconds");
+      const [snapshot] = Array.from(yield* Fiber.join(initial));
+      assert.strictEqual(snapshot?.usageLimits?.unavailable, undefined);
+      assert.deepStrictEqual(
+        snapshot?.usageLimits?.windows.map((window) => [window.id, window.usedPercent]),
+        [
+          ["go_rolling", 12],
+          ["kimi_300", 60],
+          ["zai_rolling", 40],
+          ["go_weekly", 12],
+          ["kimi_10080", 25],
+          ["zai_weekly", 10],
+          ["go_monthly", 12],
+        ],
+      );
+      assert.deepStrictEqual(zaiReads, ["test-zai-key"]);
+      assert.deepStrictEqual(kimiReads, ["Bearer test-kimi-key"]);
+    }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
   );
 
   it.effect(
@@ -571,7 +730,7 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
           instanceId: ProviderInstanceId.make("opencode-cold-start-usage"),
           usageAccess: Effect.succeed(true),
           displayName: undefined,
-          environment: [],
+          environment: (yield* isolatedHost).environment,
           enabled: true,
           config: OpenCodeDriver.defaultConfig(),
         }).pipe(
