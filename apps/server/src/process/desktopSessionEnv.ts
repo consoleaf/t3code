@@ -30,7 +30,7 @@ const DESKTOP_SESSION_ENV_KEYS: ReadonlyArray<string> = [
 ];
 
 /** Whether an environment names an X11 or Wayland display. */
-export const hasGraphicalLinuxSession = (env: NodeJS.ProcessEnv): boolean =>
+const hasGraphicalLinuxSession = (env: NodeJS.ProcessEnv): boolean =>
   [env.DISPLAY, env.WAYLAND_DISPLAY].some(
     (value) => value !== undefined && value.trim().length > 0,
   );
