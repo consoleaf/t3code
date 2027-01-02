@@ -23,6 +23,7 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as ServerConfig from "../config.ts";
 import * as ExternalLauncher from "../process/externalLauncher.ts";
+import * as DesktopSessionEnv from "../process/desktopSessionEnv.ts";
 import { AGENT_THREAD_ENV } from "../preview/PortScanner.ts";
 import * as PreviewBrowser from "../preview/PreviewBrowser.ts";
 import * as PreviewBrowserHost from "../preview/PreviewBrowserHost.ts";
@@ -419,13 +420,29 @@ const browserOpenCommand = Command.make("open", {
   ),
   Command.withHandler(({ url, ...flags }) =>
     Effect.gen(function* () {
-      const launcher = yield* ExternalLauncher.ExternalLauncher;
-      yield* openBrowserUrl({
-        url,
-        openInThread: (threadId, target) => openInThread(flags, threadId, target),
-        openOnHost: launcher.launchBrowser,
+      // The desktop-session reader classifies this CLI by launch mode, so it needs the same
+      // resolved config the auth layers get.
+      const config = yield* resolveCliAuthConfig(flags, yield* GlobalFlag.LogLevel, {
+        quietLogs: true,
+        prepareDirectories: false,
       });
-    }).pipe(Effect.provide(ExternalLauncher.layer)),
+      return yield* Effect.gen(function* () {
+        const launcher = yield* ExternalLauncher.ExternalLauncher;
+        yield* openBrowserUrl({
+          url,
+          openInThread: (threadId, target) => openInThread(flags, threadId, target),
+          openOnHost: launcher.launchBrowser,
+        });
+      }).pipe(
+        // Editor-less browser opens still resolve through the launcher's desktop session.
+        Effect.provide(
+          ExternalLauncher.layer.pipe(
+            Layer.provide(DesktopSessionEnv.layer),
+            Layer.provide(ServerConfig.layer(config)),
+          ),
+        ),
+      );
+    }),
   ),
 );
 

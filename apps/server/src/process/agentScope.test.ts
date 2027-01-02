@@ -114,13 +114,16 @@ const withFakeSystemd = <A, E>(
       stderrInvalidUtf8: false,
     });
     const runner = ProcessRunner.ProcessRunner.of({
-      run: ({ command, args }) =>
-        Effect.gen(function* () {
+      run: ({ command, args }) => {
+        // A manager-environment read is instantaneous: it is not a systemd call, so it takes no
+        // clock second and lands in `calls` only, never in what startup is awaited against.
+        if (args.includes("get-property")) {
+          const answer = managerAnswers.length > 1 ? managerAnswers.shift() : managerAnswers[0];
           calls.push(args);
-          if (args.includes("get-property")) {
-            const answer = managerAnswers.length > 1 ? managerAnswers.shift() : managerAnswers[0];
-            return output(answer ?? "");
-          }
+          return Effect.succeed(output(answer ?? ""));
+        }
+        return Effect.gen(function* () {
+          calls.push(args);
           if (timingOutVerbs.has(args[1]!)) {
             return yield* new ProcessRunner.ProcessTimeoutError({
               command,
@@ -154,7 +157,8 @@ const withFakeSystemd = <A, E>(
           Effect.tap(() => Deferred.succeed(firstCall, undefined)),
           Effect.tap(() => (slow && !bodyDone ? Effect.sleep("1 second") : Effect.void)),
           Effect.tap(() => Effect.sync(() => completed.push(args))),
-        ),
+        );
+      },
     });
     const fileSystem = yield* FileSystem.FileSystem;
     const config = yield* ServerConfig.ServerConfig;

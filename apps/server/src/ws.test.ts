@@ -162,6 +162,7 @@ import * as EventSink from "./orchestration-v2/EventSink.ts";
 import { projectIdentitiesDigest } from "./orchestration-v2/ShellStream.ts";
 import * as OrchestrationEventStore from "./persistence/OrchestrationEventStore.ts";
 import * as ExternalLauncher from "./process/externalLauncher.ts";
+import * as DesktopSessionEnv from "./process/desktopSessionEnv.ts";
 import * as ProjectEnrichment from "./project/ProjectEnrichmentService.ts";
 import * as ProjectService from "./project/ProjectService.ts";
 import { makeMcpTestBaseLayer } from "../testkit/McpToolkitSupport.ts";
@@ -443,7 +444,7 @@ const makeLayerConfigSources = () => {
     Keybindings.layer,
     EnvironmentTheme.layer,
     ProviderInstanceRegistry.layerEmpty,
-    ExternalLauncher.layer,
+    ExternalLauncher.layer.pipe(Layer.provide(DesktopSessionEnv.layer)),
     SessionStore.layer,
     PairingGrantStore.layer,
     Layer.succeed(

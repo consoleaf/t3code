@@ -36,6 +36,7 @@ import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ServerHttp from "../http.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ExternalLauncher from "../process/externalLauncher.ts";
+import * as DesktopSessionEnv from "../process/desktopSessionEnv.ts";
 import * as CliTokenManager from "./CliTokenManager.ts";
 import * as CloudLink from "./CloudLink.ts";
 import * as ConnectHttp from "./http.ts";
@@ -87,7 +88,7 @@ const layerLinkProofRoutes = HttpApiBuilder.layer(LinkProofTestApi).pipe(
   Layer.provide(EnvironmentKeys.layer),
   Layer.provide(ConnectReachability.layer),
   Layer.provide(CliTokenManager.layer),
-  Layer.provide(ExternalLauncher.layer),
+  Layer.provide(ExternalLauncher.layer.pipe(Layer.provide(DesktopSessionEnv.layer))),
   Layer.provide(EnvironmentAuth.layer),
   Layer.provide([
     ManagedPolicy.layerTest(),

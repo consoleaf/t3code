@@ -35,6 +35,7 @@ import {
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ExternalLauncher from "../process/externalLauncher.ts";
+import * as DesktopSessionEnv from "../process/desktopSessionEnv.ts";
 import { CLOUD_CLI_DESIRED_LINK_SECRET, CLOUD_CLI_LINK_REQUESTED_SECRET } from "./CliState.ts";
 import * as CliTokenManager from "./CliTokenManager.ts";
 import {
@@ -258,7 +259,7 @@ describe("releaseManagedTunnelOnShutdown", () => {
         Layer.provide(ServerSettings.ServerSettingsService.layerTest()),
         Layer.provide(ConnectReachability.layer),
         Layer.provide(CliTokenManager.layer),
-        Layer.provide(ExternalLauncher.layer),
+        Layer.provide(ExternalLauncher.layer.pipe(Layer.provide(DesktopSessionEnv.layer))),
         Layer.provide(
           EnvironmentAuth.layer.pipe(
             Layer.provide(layerManagedPolicy),

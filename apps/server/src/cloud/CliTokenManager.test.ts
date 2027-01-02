@@ -18,6 +18,7 @@ import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
 import * as ExternalLauncher from "../process/externalLauncher.ts";
+import * as DesktopSessionEnv from "../process/desktopSessionEnv.ts";
 import * as CliTokenManager from "./CliTokenManager.ts";
 
 const TEST_ENV = {
@@ -137,7 +138,19 @@ const provideRefreshManager = (
         Layer.mergeAll(
           Layer.succeed(HttpClient.HttpClient, httpClient),
           secrets,
-          ExternalLauncher.layer.pipe(Layer.provide(NodeServices.layer)),
+          ExternalLauncher.layer.pipe(
+            Layer.provide(NodeServices.layer),
+            Layer.provide(
+              DesktopSessionEnv.layer.pipe(
+                Layer.provide(NodeServices.layer),
+                Layer.provide(
+                  ServerConfig.layerTest(process.cwd(), {
+                    prefix: "t3-cli-token-manager-dse-",
+                  }).pipe(Layer.provide(NodeServices.layer)),
+                ),
+              ),
+            ),
+          ),
           NodeServices.layer,
           NodeCrypto.layer,
         ),

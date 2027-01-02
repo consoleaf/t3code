@@ -24,6 +24,7 @@ import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ExternalLauncher from "../process/externalLauncher.ts";
+import * as DesktopSessionEnv from "../process/desktopSessionEnv.ts";
 import * as CliTokenManager from "./CliTokenManager.ts";
 import * as CloudLink from "./CloudLink.ts";
 import * as ConnectReachability from "./ConnectReachability.ts";
@@ -243,7 +244,7 @@ const withService = <A, E>(
       ),
       layerAuth,
       CliTokenManager.layer.pipe(
-        Layer.provide(ExternalLauncher.layer),
+        Layer.provide(ExternalLauncher.layer.pipe(Layer.provide(DesktopSessionEnv.layer))),
         Layer.provide(Layer.mergeAll(layerSecrets, layerHttpClient, layerBase)),
       ),
       layerTestHttpServer,

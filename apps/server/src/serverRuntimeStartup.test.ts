@@ -64,6 +64,7 @@ import * as Sqlite from "./persistence/Sqlite.ts";
 import * as ManagedPolicy from "./policy/ManagedPolicy.ts";
 import * as PreviewAgentActivity from "./preview/PreviewAgentActivity.ts";
 import * as ExternalLauncher from "./process/externalLauncher.ts";
+import * as DesktopSessionEnv from "./process/desktopSessionEnv.ts";
 import * as ProjectEnrichmentService from "./project/ProjectEnrichmentService.ts";
 import * as ProjectFaviconResolver from "./project/ProjectFaviconResolver.ts";
 import * as ManagedProjectFolders from "./project/ManagedProjectFolders.ts";
@@ -457,7 +458,12 @@ const layerStartupDependencies = (options: {
       }),
     ),
     layerTestAnalytics,
-    ExternalLauncher.layer.pipe(Layer.provide(layerCoreBase)),
+    ExternalLauncher.layer.pipe(
+      Layer.provide(layerCoreBase),
+      Layer.provide(
+        DesktopSessionEnv.layer.pipe(Layer.provide(layerConfig), Layer.provide(NodeServices.layer)),
+      ),
+    ),
     Layer.succeed(
       HttpServer.HttpServer,
       HttpServer.make({

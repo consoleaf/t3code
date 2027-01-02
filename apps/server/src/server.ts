@@ -58,6 +58,7 @@ import { claimLoopback, needsLoopbackClaim } from "./loopbackClaim.ts";
 import * as Ws from "./ws.ts";
 import * as AgentScopeLive from "./process/agentScope.ts";
 import * as ExternalLauncher from "./process/externalLauncher.ts";
+import * as DesktopSessionEnv from "./process/desktopSessionEnv.ts";
 import * as AsarSafeFileSystem from "./AsarSafeFileSystem.ts";
 import * as ProcessLauncher from "./process/ProcessLauncher.ts";
 import * as SpawnWorker from "./process/SpawnWorker.ts";
@@ -350,6 +351,8 @@ const layerDesktopTelemetryReceiver = DesktopTelemetryReceiver.layer.pipe(
 // The launcher reads the receiver optionally, so the dependency has to be provided by hand.
 const layerExternalLauncher = ExternalLauncher.layer.pipe(
   Layer.provide(layerDesktopTelemetryReceiver),
+  // Agent scopes and editor launches read the desktop session through this one reader.
+  Layer.provide(DesktopSessionEnv.layer),
 );
 
 const layerResourceTelemetry = ResourceTelemetry.layer.pipe(
@@ -1564,6 +1567,7 @@ export const layerApplication = Layer.unwrap(
       Layer.provide(layerApplicationObservability),
       Layer.provideMerge(FetchHttpClient.layer),
       Layer.provide(VcsProcess.layer),
+      Layer.provide(DesktopSessionEnv.layer),
       Layer.provideMerge(AgentScopeLive.layer),
       Layer.provideMerge(layerPlatformServices),
       Layer.provideMerge(FeatureFlags.layer),

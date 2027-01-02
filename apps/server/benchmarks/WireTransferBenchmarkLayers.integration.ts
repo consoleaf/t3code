@@ -75,6 +75,7 @@ import * as PullRequestFilesViewed from "../src/persistence/PullRequestFilesView
 import * as SqlitePersistence from "../src/persistence/Sqlite.ts";
 import * as ManagedPolicy from "../src/policy/ManagedPolicy.ts";
 import * as ExternalLauncher from "../src/process/externalLauncher.ts";
+import * as DesktopSessionEnv from "../src/process/desktopSessionEnv.ts";
 import * as ProcessRunner from "../src/processRunner.ts";
 import * as ManagedProjectFolders from "../src/project/ManagedProjectFolders.ts";
 import * as ProjectCloneTracker from "../src/project/ProjectCloneTracker.ts";
@@ -386,7 +387,7 @@ export function makeWireBenchmarkServicesLayer(input: WireBenchmarkServicesInput
           )(() => Effect.succeed("file-explorer" as const)),
         }),
       ),
-    ).pipe(Layer.provide(ExternalLauncher.layer)),
+    ).pipe(Layer.provide(ExternalLauncher.layer.pipe(Layer.provide(DesktopSessionEnv.layer)))),
     Layer.succeed(
       RemoteOpenTargets.RemoteOpenTargets,
       RemoteOpenTargets.RemoteOpenTargets.of({
