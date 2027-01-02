@@ -157,6 +157,7 @@ function tracker(
   return GitLabIssueTracker.make.pipe(
     Effect.provide(
       Layer.mock(GitLabCli.GitLabCli)({
+        loginHost: Effect.succeed,
         execute: (input) => {
           const output = onExecute(input.args, input);
           return Effect.succeed(
@@ -246,12 +247,162 @@ describe("GitLabIssueTracker", () => {
     }),
   );
 
-  it.effect("pages a listing by GitLab's page number and stops on a short page", () =>
+  it.effect("keeps issue label changes from later resource event pages", () =>
+    Effect.gen(function* () {
+      const visited: Array<string> = [];
+      const api = yield* tracker((args) => {
+        const path = args[1]!;
+        if (!path.includes("/resource_label_events?")) return answer(path);
+        visited.push(path);
+        const next = path.endsWith("&page=1") ? "2" : "";
+        const body = next
+          ? answer(path)
+          : encode([
+              { id: 7, action: "add", created_at: "2026-07-04T00:00:00Z", label: { name: "p1" } },
+            ]);
+        return args.includes("--include")
+          ? `HTTP/2 200\r\nX-Next-Page: ${next}\r\n\r\n${body}`
+          : body;
+      });
+      const issue = yield* api.getIssue({
+        cwd: "/w",
+        host: "gitlab.example.com",
+        scope: "acme/web",
+        key: "42",
+      });
+      expect(issue.events).toContainEqual(
+        expect.objectContaining({ kind: "labeled", detail: "p1" }),
+      );
+      expect(visited.map((path) => path.split("&page=")[1])).toEqual(["1", "2"]);
+    }),
+  );
+
+  it.effect("keeps issue state transitions from later resource event pages", () =>
+    Effect.gen(function* () {
+      const visited: Array<string> = [];
+      const api = yield* tracker((args) => {
+        const path = args[1]!;
+        if (!path.includes("/resource_state_events?")) return answer(path);
+        visited.push(path);
+        const next = path.endsWith("&page=1") ? "2" : "";
+        const event = next
+          ? { id: 4, state: "closed", created_at: "2026-07-01T02:00:00Z" }
+          : { id: 5, state: "reopened", created_at: "2026-07-01T03:00:00Z" };
+        const body = encode([event]);
+        return args.includes("--include")
+          ? `HTTP/2 200\r\nX-Next-Page: ${next}\r\n\r\n${body}`
+          : body;
+      });
+      const issue = yield* api.getIssue({
+        cwd: "/w",
+        host: "gitlab.example.com",
+        scope: "acme/web",
+        key: "42",
+      });
+      expect(
+        issue.events.filter((event) => event.id.startsWith("state-")).map((event) => event.kind),
+      ).toEqual(["closed", "reopened"]);
+      expect(visited.map((path) => path.split("&page=")[1])).toEqual(["1", "2"]);
+    }),
+  );
+
+  it.effect("counts raw state events when pagination headers are missing", () =>
+    Effect.gen(function* () {
+      const visited: Array<string> = [];
+      const api = yield* tracker((args) => {
+        const path = args[1]!;
+        if (!path.includes("/resource_state_events?")) return answer(path);
+        visited.push(path);
+        return path.endsWith("&page=1")
+          ? encode(
+              Array.from({ length: 100 }, (_, id) => ({
+                id,
+                state: "unknown",
+                created_at: "2026-07-01T00:00:00Z",
+              })),
+            )
+          : encode([{ id: 101, state: "reopened", created_at: "2026-07-02T00:00:00Z" }]);
+      });
+      const issue = yield* api.getIssue({
+        cwd: "/w",
+        host: "gitlab.example.com",
+        scope: "acme/web",
+        key: "42",
+      });
+      expect(
+        issue.events.filter((event) => event.id.startsWith("state-")).map((event) => event.id),
+      ).toEqual(["state-101"]);
+      expect(visited.map((path) => path.split("&page=")[1])).toEqual(["1", "2"]);
+    }),
+  );
+
+  it.effect("opens on the newest comments and pages back to older ones", () =>
+    Effect.gen(function* () {
+      // 100 early system notes, then 105 comments: GitLab pages by its own sort and filter.
+      const notes = [
+        ...Array.from({ length: 100 }, (_, index) => ({
+          id: index + 1,
+          body: "changed the description",
+          author: { username: "theo" },
+          created_at: `2026-01-01T00:${String(Math.floor(index / 60)).padStart(2, "0")}:${String(index % 60).padStart(2, "0")}Z`,
+          system: true,
+        })),
+        ...Array.from({ length: 105 }, (_, index) => ({
+          id: 1000 + index,
+          body: `Comment ${index + 1}`,
+          author: { username: "julius" },
+          system: false,
+          created_at: `2026-01-02T00:${String(Math.floor(index / 60)).padStart(2, "0")}:${String(index % 60).padStart(2, "0")}Z`,
+        })),
+      ];
+      const api = yield* tracker((args) => {
+        const path = args[1]!;
+        if (!path.startsWith("projects/acme%2Fweb/issues/42/notes")) {
+          return path === "graphql"
+            ? encode({ data: { currentUser: { username: "julius" }, project: null } })
+            : answer(path);
+        }
+        const params = new URLSearchParams(path.split("?")[1]);
+        const filter = params.get("activity_filter");
+        const kept = notes.filter((note) =>
+          filter === "only_comments"
+            ? note.system !== true
+            : filter === "only_activity"
+              ? note.system === true
+              : true,
+        );
+        const ordered = params.get("sort") === "desc" ? kept.toReversed() : kept;
+        const page = Number(params.get("page"));
+        const body = ordered.slice((page - 1) * 100, page * 100);
+        const next = page * 100 < ordered.length ? String(page + 1) : "";
+        return `HTTP/2 200\r\nX-Next-Page: ${next}\r\n\r\n${encode(body)}`;
+      });
+      const target = { cwd: "/w", host: "gitlab.com", scope: "acme/web", key: "42" };
+      const issue = yield* api.getIssue(target);
+      expect(issue.comments.at(-1)?.body).toBe("Comment 105");
+      expect(issue.comments).toHaveLength(100);
+      expect(issue.comments[0]?.body).toBe("Comment 6");
+      const older = yield* api.getComments({ ...target, cursor: issue.commentsCursor! });
+      expect(older.comments.map((comment) => comment.body)).toEqual([
+        "Comment 1",
+        "Comment 2",
+        "Comment 3",
+        "Comment 4",
+        "Comment 5",
+      ]);
+    }),
+  );
+
+  it.effect("pages a listing across limit changes and stops on a short page", () =>
     Effect.gen(function* () {
       const paths: string[] = [];
+      const rows = [40, 41, 42, 43, 44, 45, 46, 47].map((iid) => ({ ...ISSUE, iid }));
       const api = yield* tracker((args) => {
         paths.push(args[1]!);
-        return encode([ISSUE]);
+        const params = new URLSearchParams(args[1]!.split("?")[1]);
+        const perPage = Number(params.get("per_page"));
+        const start = (Number(params.get("page")) - 1) * perPage;
+        return encode(rows.slice(start, start + perPage));
       });
       const page = yield* api.listIssues({
         cwd: "/w",
@@ -287,7 +438,25 @@ describe("GitLabIssueTracker", () => {
       expect(page.items[0]?.key).toBe("42");
       // A host that ignores with_labels_details still sends names, which keep their chips.
       expect(page.items[0]?.labels).toEqual([{ name: "bug", color: null }]);
-      expect(page.nextCursor).toBe("4");
+
+      const keys: string[] = [];
+      let cursor = page.nextCursor;
+      for (const limit of [2, 5, 5]) {
+        const next = yield* api.listIssues({
+          cwd: "/w",
+          host: "gitlab.com",
+          scope: "acme/web",
+          state: "open",
+          involvement: "all",
+          sort: "updated",
+          limit,
+          cursor: cursor ?? undefined,
+        });
+        keys.push(...next.items.map((issue) => issue.key));
+        cursor = next.nextCursor;
+      }
+      expect(keys).toEqual(["43", "44", "45", "46", "47"]);
+      expect(cursor).toBeNull();
     }),
   );
 

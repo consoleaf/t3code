@@ -1,14 +1,19 @@
 import { getFiletypeFromFileName } from "@pierre/diffs/utils/getFiletypeFromFileName";
 import { msg, T, useGT, useMessages } from "gt-react";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import type { MessageResolver } from "~/i18n/messages";
 import { useNativeFileDrag } from "../../useNativeFileDrag";
-import { resolvePathLinkTarget } from "@t3tools/shared/fileLinks";
+import { resolveLiteralFilePath } from "@t3tools/shared/fileLinks";
 import { documentChipKindForFileName } from "~/pierre-icons";
 import { PullRequestGlyph } from "../pullRequest/pullRequestIcons";
 import { ReadOnlySourcePreview } from "../files/AttachmentFilePreview";
 import { useRightPanelStore } from "~/rightPanelStore";
 import { readThreadShell } from "~/state/entities";
-import { COMPOSER_CONTEXT_KINDS } from "@t3tools/contracts";
+import {
+  COMPOSER_CONTEXT_KINDS,
+  type ComposerContextId,
+  type KnownComposerContextRecord,
+} from "@t3tools/contracts/composerContext";
 import { formatAttachmentSize } from "@t3tools/client-runtime/state/attachments";
 import { fileQuotePreview } from "@t3tools/client-runtime/user-message";
 import { useRenderedAppearance } from "~/hooks/useTheme";
@@ -32,9 +37,9 @@ import {
 } from "./AssistantCitationChip";
 import { Popover, PopoverPopup, PopoverTitle, PopoverTrigger } from "../ui/popover";
 import { cn } from "~/lib/utils";
+import { textDirection } from "~/textDirection";
 import { isFileQuoteReviewComment } from "@t3tools/shared/reviewCommentFormat";
 import { MessageCircleIcon, MousePointerClickIcon, PaintbrushIcon } from "lucide-react";
-import type { ComposerContextId, KnownComposerContextRecord } from "@t3tools/contracts";
 import { buildExpandedImagePreview } from "./ExpandedImagePreview";
 import { WorkspaceEntryIcon, WorkspaceEntryTooltip } from "./WorkspaceEntryIcon";
 import { TerminalContextInlineChip } from "./TerminalContextInlineChip";
@@ -139,8 +144,10 @@ function UserMessageMentionChip(props: {
 }) {
   const gt = useGT();
   const ctx = use(TimelineRowCtx);
-  const nativeDrag = useNativeFileDrag(ctx.activeThreadEnvironmentId, () =>
-    resolvePathLinkTarget(props.record.path, ctx.workspaceRoot ?? ""),
+  const nativeDrag = useNativeFileDrag(
+    ctx.activeThreadEnvironmentId,
+    () => resolveLiteralFilePath(props.record.path, ctx.workspaceRoot ?? ""),
+    { mayEndInPosition: true },
   );
   return (
     <SharedTooltipTrigger
@@ -227,6 +234,8 @@ function UserMessagePreviewAnnotationDetails(props: {
   const messages = useMessages();
   const visibleElements = props.record.elements ?? [];
   const targetText = previewAnnotationTargetText(props.record, messages);
+  const pageLabel =
+    props.record.pageTitle?.trim() || props.record.pageUrl || gt`Preview annotation`;
   return (
     <div className="max-w-full overflow-hidden rounded-lg border border-border/70 bg-background/70">
       {props.image?.previewUrl ? (
@@ -252,16 +261,23 @@ function UserMessagePreviewAnnotationDetails(props: {
         </div>
       )}
       <div className="min-w-0 px-3 py-2.5">
-        <div className="text-message-foreground text-xs font-medium">
-          {props.record.pageTitle?.trim() || props.record.pageUrl || gt`Preview annotation`}
+        <div className="text-message-foreground text-xs font-medium" dir={textDirection(pageLabel)}>
+          {pageLabel}
         </div>
         {props.record.comment ? (
-          <div className="mt-1 whitespace-pre-wrap wrap-break-word text-sm">
+          <div
+            className="mt-1 whitespace-pre-wrap wrap-break-word text-sm"
+            dir={textDirection(props.record.comment)}
+          >
             {props.record.comment}
           </div>
         ) : null}
         <div className="mt-1 flex items-center gap-2 text-secondary-label text-3xs">
-          {targetText ? <span className="truncate">{targetText}</span> : null}
+          {targetText ? (
+            <span dir="auto" className="truncate">
+              {targetText}
+            </span>
+          ) : null}
           {(props.record.styleChanges?.length ?? 0) > 0 ? (
             <span className="inline-flex shrink-0 items-center gap-1">
               <PaintbrushIcon className="size-3" />
@@ -312,11 +328,15 @@ function UserMessageElementDetails({
   const sourceLabel = record.source?.fileName
     ? `${record.source.fileName}${record.source.lineNumber === null ? "" : `:${record.source.lineNumber}`}`
     : null;
+  const pageLabel = record.pageTitle?.trim() || record.pageUrl;
   return (
     <div className="max-w-full overflow-hidden rounded-lg border border-border/70 bg-background/70">
       <div className="border-b border-border/70 px-3 py-2.5">
-        <div className="truncate text-message-foreground text-xs font-medium">
-          {record.pageTitle?.trim() || record.pageUrl}
+        <div
+          className="truncate text-message-foreground text-xs font-medium"
+          dir={textDirection(pageLabel)}
+        >
+          {pageLabel}
         </div>
         <div className="mt-0.5 truncate text-secondary-label text-3xs">{record.pageUrl}</div>
       </div>
@@ -345,6 +365,7 @@ function UserMessageElementDetails({
 }
 
 interface UserMessageContextRenderContext {
+  threadRef: ScopedThreadRef | null;
   reference: ChatMarkdownContextReference;
   annotationImage: ChatImageAttachment | null;
   attachment: ChatImageAttachment | ChatFileAttachment | null;
@@ -410,6 +431,7 @@ const userMessageContextPresentationRegistry = createContextPresentationRegistry
         record.kind === "response" ? (
           <ResponseReplyCard
             record={record}
+            threadRef={context.threadRef}
             copyMarkdown={context.copyMarkdown}
             leading={context.reference.leading ?? false}
             trailing={context.reference.trailing ?? false}
@@ -613,6 +635,8 @@ const userMessageContextPresentationRegistry = createContextPresentationRegistry
 });
 
 export function UserMessageContextReferenceChip(props: {
+  /** The thread the message shows in. */
+  threadRef: ScopedThreadRef | null;
   reference: ChatMarkdownContextReference;
   record: KnownComposerContextRecord | undefined;
   annotationImage: ChatImageAttachment | null;
@@ -629,6 +653,7 @@ export function UserMessageContextReferenceChip(props: {
     label: props.reference.label,
   });
   return userMessageContextPresentationRegistry.render(props.reference.kind, props.record, {
+    threadRef: props.threadRef,
     reference: props.reference,
     annotationImage: props.annotationImage,
     attachment: props.attachment,

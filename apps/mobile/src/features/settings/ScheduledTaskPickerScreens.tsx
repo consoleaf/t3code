@@ -3,9 +3,12 @@ import { NativeScrollView } from "../../native/NativeScrollViewMarker";
 import { LegendList } from "@legendapp/list/react-native";
 import { useNavigation } from "@react-navigation/native";
 import { scheduledTaskDestinationRows } from "@t3tools/client-runtime/scheduled-task-destination";
-import { scheduledTaskWorktreeBaseRef } from "@t3tools/client-runtime/scheduled-task-worktree";
-import { trimAsciiWhitespace } from "@t3tools/contracts";
-import { refSearchMatches } from "@t3tools/shared/git";
+import {
+  scheduledTaskBaseBranches,
+  scheduledTaskWorktreeBaseRef,
+} from "@t3tools/client-runtime/scheduled-task-worktree";
+import { trimAsciiWhitespace } from "@t3tools/contracts/baseSchemas";
+import { sanitizeNewRefName } from "@t3tools/shared/git";
 import * as Haptics from "expo-haptics";
 import { useMemo, useState } from "react";
 import { Platform } from "react-native";
@@ -15,11 +18,10 @@ import { AppText as Text } from "../../components/ui/AppText";
 import { SelectionRow } from "../../components/ui/SelectionRow";
 import { useSearchToolbarInset } from "../../components/ui/useBarInset";
 import { buildModelOptions, groupByProvider } from "../../lib/modelOptions";
-import { resolveProviderOptionDescriptors } from "../../lib/providerOptions";
 import {
+  useDestinationThreadShells,
   useEnvironmentServerConfig,
   useProjects,
-  useVisibleThreadShells,
 } from "../../state/entities";
 import { useDebouncedValue, usePaginatedBranches, useThreadSearch } from "../../state/queries";
 import { BranchPickerScreen } from "../threads/NewTaskContextPickerScreens";
@@ -49,19 +51,6 @@ export function ScheduledTaskModelPickerRouteScreen() {
     [config, selectedModel, projectId],
   );
   const providerGroups = useMemo(() => groupByProvider(models), [models]);
-  const selectedOption = models.find(
-    (option) =>
-      option.selection.instanceId === selectedModel?.instanceId &&
-      option.selection.model === selectedModel.model,
-  );
-  const optionDescriptors = useMemo(
-    () =>
-      resolveProviderOptionDescriptors({
-        capabilities: selectedOption?.capabilities,
-        selections: selectedModel?.options,
-      }),
-    [selectedOption?.capabilities, selectedModel?.options],
-  );
 
   if (!editor) return <MissingTaskDraft />;
 
@@ -92,7 +81,6 @@ export function ScheduledTaskModelPickerRouteScreen() {
             : current,
         )
       }
-      optionDescriptors={optionDescriptors}
       onUpdateOptionSelections={(options) =>
         setEditor((current) =>
           current?.draft.modelSelection
@@ -134,15 +122,14 @@ export function ScheduledTaskBranchPickerRouteScreen() {
         entry.environmentId === editor?.environmentId && entry.id === editor.draft.projectId,
     ) ?? null;
   const [query, setQuery] = useState("");
-  const debouncedQuery = useDebouncedValue(query, 150);
+  const sanitizedQuery = sanitizeNewRefName(query);
+  const debouncedQuery = useDebouncedValue(sanitizedQuery, 150);
   const branches = usePaginatedBranches({
     environmentId: editor?.environmentId ?? null,
     cwd: project?.workspaceRoot ?? null,
     query: debouncedQuery,
   });
-  const visibleBranches = branches.refs.filter(
-    (branch) => !branch.isRemote && refSearchMatches(branch.name, query.trim()),
-  );
+  const visibleBranches = scheduledTaskBaseBranches(branches.refs, query);
 
   if (!editor) return <MissingTaskDraft />;
 
@@ -152,15 +139,13 @@ export function ScheduledTaskBranchPickerRouteScreen() {
       project={project}
       branches={visibleBranches}
       selectedBranchName={
-        trimAsciiWhitespace(editor.draft.baseRef) || debouncedQuery.trim() || branches.data === null
+        trimAsciiWhitespace(editor.draft.baseRef) || debouncedQuery || branches.data === null
           ? editor.draft.baseRef
           : scheduledTaskWorktreeBaseRef("", branches.refs)
       }
       query={query}
       onQueryChange={setQuery}
-      loading={
-        query.trim() !== debouncedQuery.trim() || (branches.isPending && branches.data === null)
-      }
+      loading={sanitizedQuery !== debouncedQuery || (branches.isPending && branches.data === null)}
       error={project ? branches.error : gt`This project is no longer available.`}
       refreshing={branches.isFetchingNextPage}
       hasMore={branches.data?.nextCursor != null}
@@ -201,7 +186,7 @@ export function ScheduledTaskThreadPickerRouteScreen() {
   const projectId = editor?.draft.projectId ?? null;
   const threadId = editor?.draft.threadId ?? null;
   const currentLabel = useScheduledTaskDestinationLabel(environmentId, threadId);
-  const shells = useVisibleThreadShells();
+  const shells = useDestinationThreadShells();
   const [query, setQuery] = useState("");
   const search = {
     value: query,

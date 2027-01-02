@@ -1,4 +1,4 @@
-import { AgentFeedbackKind, AgentFeedbackTrace } from "@t3tools/contracts";
+import { AgentFeedbackKind, AgentFeedbackTrace } from "@t3tools/contracts/agentFeedback";
 import { resolveT3McpToolId } from "@t3tools/shared/t3McpToolPresentation";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
@@ -48,15 +48,24 @@ export const FeedbackReport = Schema.Struct({
   trace: Schema.NullOr(FeedbackTrace),
 });
 
-/** What `t3_feedback` answers: the report, with only the size of what its trace attached. */
+export const automaticFeedbackNote = (sent: boolean) =>
+  sent
+    ? "Queued metadata for delivery, including kind and subject. The report text (expected, actual, workaround), threadId, id and createdAt stayed local. No conversation was sent."
+    : "Saved locally. Nothing was sent.";
+
+/** The local report and delivery status for automatic feedback. */
 export const FeedbackSubmitResult = Schema.Struct({
   ...reportFields,
   ...storedFields,
+  note: Schema.optionalKey(Schema.String),
   trace: Schema.NullOr(FeedbackTrace.mapFields(Struct.omit(["entries"]))),
 });
 
 export const FEEDBACK_AWAITING_APPROVAL_NOTE =
   "The user sees this report in a card and chooses there whether to send it and whether to include the conversation. Nothing is sent until they do, and you will not learn their choice. Do not wait for it or send it another way. Call again only if the user asks to change it; that shows a new card.";
+
+/** Telemetry can resume before the user answers, so this does not promise either outcome. */
+export const FEEDBACK_AWAITING_APPROVAL_TELEMETRY_OFF_NOTE = `${FEEDBACK_AWAITING_APPROVAL_NOTE} Telemetry is off or paused right now. If it still is when they choose Send, the report stays on this machine and does not reach the T3 team.`;
 
 /** What `t3_feedback` answers for a requested report: shown to the user, not yet sent. */
 export const FeedbackAwaitingApproval = Schema.Struct({
@@ -66,7 +75,7 @@ export const FeedbackAwaitingApproval = Schema.Struct({
 export type FeedbackAwaitingApproval = typeof FeedbackAwaitingApproval.Type;
 
 export const FEEDBACK_OFF_MESSAGE =
-  "Agent feedback is off. Turn it on in T3 Code under Settings > Labs, then try again.";
+  "Agent feedback is off. Turn it on in T3 Code under Settings > Maintenance, then try again.";
 
 export class FeedbackOffError extends Schema.TaggedError<FeedbackOffError>()(
   "FeedbackOffError",
@@ -152,7 +161,10 @@ const T3_CLI_COMMANDS: ReadonlyArray<string> = [
   "t3 environment link",
   "t3 environment list",
   "t3 environment unlink",
+  "t3 mcp",
+  "t3 mcp url",
   "t3 browser",
+  "t3 browser open",
   "t3 browser setup",
   "t3 project",
   "t3 project add",
@@ -164,6 +176,12 @@ const T3_CLI_COMMANDS: ReadonlyArray<string> = [
   "t3 thread send",
   "t3 thread show",
   "t3 thread configure",
+  "t3 thread settle",
+  "t3 thread unsettle",
+  "t3 usage",
+  "t3 usage limits",
+  "t3 usage tokens",
+  "t3 usage cost",
   "t3 feedback",
   "t3 feedback list",
   "t3 workflow",
@@ -203,6 +221,7 @@ const T3_CLI_COMMANDS: ReadonlyArray<string> = [
   "t3 policy check",
   "t3 policy templates",
   "t3 policy settings",
+  "t3 policy sign",
   "t3 triage",
   "t3 connect",
   "t3 connect link",

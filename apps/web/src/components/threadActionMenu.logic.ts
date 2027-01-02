@@ -1,8 +1,11 @@
-import type { ContextMenuItem, KeybindingCommand, ThreadGroup } from "@t3tools/contracts";
+import { captainMoveMenu, type ListedCaptain } from "@t3tools/client-runtime/state/captain";
+import type { ContextMenuItem } from "@t3tools/contracts/ipc";
+import type { KeybindingCommand } from "@t3tools/contracts/keybindings";
+import type { ThreadGroup } from "@t3tools/contracts/orchestrationV2";
 import type { SnoozePreset } from "@t3tools/client-runtime/state/thread-settled";
-import { msg } from "gt-react";
+import { mSource, msg } from "gt-react";
 
-import { m, type MessageResolver } from "../i18n/messages";
+import type { MessageResolver } from "../i18n/messages";
 
 export type ThreadActionMenuId =
   | "find"
@@ -21,6 +24,9 @@ export type ThreadActionMenuId =
   | `snooze:${string}`
   | "unsnooze"
   | GroupMenuId
+  | "make-captain"
+  | "end-captain"
+  | CaptainMoveMenuId
   | "rename"
   | "regenerate-title"
   | "mark-unread"
@@ -40,6 +46,9 @@ export type ThreadActionMenuId =
 /** `group` opens the dialog. `group:<id>` joins that group. `groups` is the submenu itself. */
 export type GroupMenuId = "groups" | "group" | `group:${string}` | "ungroup";
 
+/** `captain:<id>` moves the thread there. `captains` is the submenu itself. */
+export type CaptainMoveMenuId = "captains" | `captain:${string}` | "leave-captain";
+
 export type DraftActionMenuId =
   | "copy"
   | "copy-path"
@@ -53,7 +62,7 @@ export function buildDraftActionMenuItems(
     readonly hasBranch: boolean;
     readonly hasProject: boolean;
   },
-  resolve: MessageResolver = m,
+  resolve: MessageResolver = mSource,
 ): ReadonlyArray<ContextMenuItem<DraftActionMenuId>> {
   return [
     {
@@ -112,6 +121,12 @@ export interface ThreadActionMenuState {
   /** False where no inline title editor is rendered, such as sidebar search results. */
   readonly canRename?: boolean;
   readonly grouped?: boolean;
+  /** Whether the thread is a captain. Omitted where it can neither become nor stop being one. */
+  readonly captain?: boolean | undefined;
+  /** The captains this thread can move to. */
+  readonly captains?: ReadonlyArray<ListedCaptain>;
+  /** A captain runs this thread and can give it back. */
+  readonly canLeaveCaptain?: boolean;
   /** The groups this thread can join. */
   readonly groups?: ReadonlyArray<ThreadGroup>;
   readonly branch: string | null;
@@ -125,6 +140,8 @@ export interface ThreadActionMenuState {
   readonly isRunning: boolean;
   /** The server marks unread against the latest run's completion, so in-flight runs cannot be. */
   readonly hasCompletedRun: boolean;
+  /** False when `thread.toggleRead` would mark read or refuse, so hide its hint on Mark unread. */
+  readonly canToggleUnread?: boolean;
   readonly supports: {
     readonly settlement: boolean;
     readonly autoSettleOptOut: boolean;
@@ -180,13 +197,19 @@ export function threadActionRequiresOperate(action: ThreadActionMenuId): boolean
 }
 
 /**
- * The server marks unread against the latest run's completion, and a stopped run never reads as
- * unread, so only a run that finished on its own can be marked unread.
+ * A stopped run and a scheduled check that said nothing have no result of their own to mark
+ * unread, so the menus leave the action out after one.
  */
 export function canMarkLatestRunUnread(
   run: { readonly status: string; readonly completedAt?: string | null } | null | undefined,
+  source?: { readonly latestRunQuiet?: boolean | undefined } | undefined,
 ): boolean {
-  return run?.completedAt != null && run.status !== "interrupted" && run.status !== "cancelled";
+  return (
+    run?.completedAt != null &&
+    run.status !== "interrupted" &&
+    run.status !== "cancelled" &&
+    source?.latestRunQuiet !== true
+  );
 }
 
 export function isThreadTriageAction(action: string): boolean {
@@ -199,6 +222,55 @@ export function isThreadTriageAction(action: string): boolean {
   );
 }
 
+export function buildCaptainMoveItems(
+  captains: ReadonlyArray<ListedCaptain>,
+  resolve: MessageResolver,
+): ReadonlyArray<ContextMenuItem<CaptainMoveMenuId>> {
+  const menu = captainMoveMenu(captains, resolve);
+  if (menu === null) return [];
+  return [
+    {
+      id: menu.id,
+      label: menu.title,
+      icon: "ship-wheel",
+      ...(menu.choices.length === 0
+        ? {}
+        : { children: menu.choices.map(({ id, title }) => ({ id, label: title })) }),
+    },
+  ];
+}
+
+/** A captain's tools come with its session, so the role changes only between turns. */
+function captainMenuItems(
+  state: Pick<ThreadActionMenuState, "captain" | "captains" | "canLeaveCaptain" | "isRunning">,
+  resolve: MessageResolver,
+): ReadonlyArray<ContextMenuItem<ThreadActionMenuId>> {
+  return [
+    ...buildCaptainMoveItems(state.captains ?? [], resolve),
+    ...(state.canLeaveCaptain
+      ? [
+          {
+            id: "leave-captain" as const,
+            label: resolve(msg("Remove from captain")),
+            icon: "ship-wheel",
+          },
+        ]
+      : []),
+    ...(state.captain === undefined
+      ? []
+      : [
+          {
+            id: state.captain ? ("end-captain" as const) : ("make-captain" as const),
+            label: state.captain
+              ? resolve(msg("Stop being captain"))
+              : resolve(msg("Make captain")),
+            icon: "ship-wheel",
+            disabled: state.isRunning,
+          },
+        ]),
+  ];
+}
+
 /** Lists the groups to join. With none to join, the entry opens the dialog for a new group. */
 export function buildGroupMenuItems(
   state: {
@@ -206,7 +278,7 @@ export function buildGroupMenuItems(
     readonly groups: ReadonlyArray<ThreadGroup>;
     readonly disabled?: boolean;
   },
-  resolve: MessageResolver = m,
+  resolve: MessageResolver = mSource,
 ): ReadonlyArray<ContextMenuItem<GroupMenuId>> {
   const { grouped, groups } = state;
   const lock = state.disabled ? { disabled: true } : {};
@@ -253,14 +325,17 @@ export const THREAD_ACTION_SHORTCUTS: Partial<Record<ThreadActionMenuId, Keybind
   pin: "thread.pin",
   unpin: "thread.pin",
   "regenerate-title": "thread.regenerateTitle",
+  "mark-unread": "thread.toggleRead",
 };
 
 function withShortcutDetails(
   items: ReadonlyArray<ContextMenuItem<ThreadActionMenuId>>,
   shortcutLabel: ThreadActionMenuState["shortcutLabel"],
+  canToggleUnread: boolean,
 ): ReadonlyArray<ContextMenuItem<ThreadActionMenuId>> {
   if (!shortcutLabel) return items;
   return items.map((item) => {
+    if (item.id === "mark-unread" && !canToggleUnread) return item;
     const command = THREAD_ACTION_SHORTCUTS[item.id];
     const label = command ? shortcutLabel(command) : null;
     return label ? { ...item, detail: label } : item;
@@ -292,11 +367,6 @@ function copyChildren(
 ): ReadonlyArray<ContextMenuItem<ThreadActionMenuId>> {
   return [
     { id: "copy-thread-id", label: resolve(msg("Thread ID")), icon: "hash" },
-    {
-      id: "copy-thread",
-      label: resolve(msg({ context: "copy a link to the thread" })`Thread link`),
-      icon: "message-square",
-    },
     ...(branch
       ? [
           {
@@ -363,14 +433,17 @@ function lockForReadOnly(
   });
 }
 
-/**
- * The sidebar row menu: text only, in four groups (status, edit and organize, transfer and copy,
- * remove). Header-only actions such as New thread on branch and Auto-settle stay in the thread
- * header and command palette, and project settings and filters stay in the project controls.
- */
+function newThreadOnBranchItem(branch: string, resolve: MessageResolver) {
+  return {
+    id: "new-thread-on-branch" as const,
+    label: resolve(msg`New thread on ${{ branch }}`),
+  };
+}
+
+/** The sidebar row menu uses text only. Project settings and filters live in the project controls. */
 export function buildSidebarThreadMenuItems(
   state: SidebarThreadMenuState,
-  resolve: MessageResolver = m,
+  resolve: MessageResolver = mSource,
 ): ReadonlyArray<ContextMenuItem<ThreadActionMenuId>> {
   const status: ReadonlyArray<ContextMenuItem<ThreadActionMenuId>> = [
     ...(state.supports.pinning
@@ -487,8 +560,10 @@ export function buildSidebarThreadMenuItems(
         },
         organize,
       ),
+      ...captainMenuItems(state, resolve).map(({ icon: _icon, ...item }) => item),
     ],
     [
+      ...(state.branch ? [newThreadOnBranchItem(state.branch, resolve)] : []),
       ...(state.canPopout
         ? [
             {
@@ -506,9 +581,10 @@ export function buildSidebarThreadMenuItems(
         },
         handOff,
       ),
+      { id: "copy-thread", label: resolve(msg("Copy link")) },
       {
         id: "copy",
-        label: resolve(msg({ context: "submenu of things to copy" })`Copy`),
+        label: resolve(msg({ context: "submenu of other things to copy" })`Copy other`),
         children: copyChildren(state.branch, resolve).map(({ icon: _icon, ...child }) => child),
       },
     ],
@@ -527,13 +603,17 @@ export function buildSidebarThreadMenuItems(
       },
     ],
   ]);
-  const items = withShortcutDetails(groupedItems, state.shortcutLabel);
+  const items = withShortcutDetails(
+    groupedItems,
+    state.shortcutLabel,
+    state.canToggleUnread !== false,
+  );
   return state.canOperate ? items : lockForReadOnly(items, state.canTriage === true);
 }
 
 export function buildThreadActionMenuItems(
   state: ThreadActionMenuState,
-  resolve: MessageResolver = m,
+  resolve: MessageResolver = mSource,
 ): ReadonlyArray<ContextMenuItem<ThreadActionMenuId>> {
   const menuItems: ReadonlyArray<ContextMenuItem<ThreadActionMenuId>> = [
     // The way back leads a popped-out thread's menu.
@@ -559,13 +639,7 @@ export function buildThreadActionMenuItems(
         ]
       : []),
     ...(state.branch
-      ? [
-          {
-            id: "new-thread-on-branch" as const,
-            label: resolve(msg`New thread on ${{ branch: state.branch }}`),
-            icon: "message-square-plus",
-          },
-        ]
+      ? [{ ...newThreadOnBranchItem(state.branch, resolve), icon: "message-square-plus" }]
       : []),
     ...(state.supports.pinning
       ? [
@@ -601,6 +675,7 @@ export function buildThreadActionMenuItems(
     ...(state.grouped !== undefined
       ? buildGroupMenuItems({ grouped: state.grouped, groups: state.groups ?? [] }, resolve)
       : []),
+    ...captainMenuItems(state, resolve),
     {
       id: "rename",
       label: resolve(msg("Rename thread")),
@@ -679,10 +754,15 @@ export function buildThreadActionMenuItems(
         ]
       : []),
     {
-      id: "copy",
-      label: resolve(msg({ context: "submenu of things to copy" })`Copy`),
-      icon: "copy",
+      id: "copy-thread",
+      label: resolve(msg("Copy link")),
+      icon: "message-square",
       separatorBefore: true,
+    },
+    {
+      id: "copy",
+      label: resolve(msg({ context: "submenu of other things to copy" })`Copy other`),
+      icon: "copy",
       children: copyChildren(state.branch, resolve),
     },
     { id: "project-settings", label: resolve(msg("Project settings")), icon: "settings" },
@@ -700,6 +780,10 @@ export function buildThreadActionMenuItems(
       icon: "trash",
     },
   ];
-  const items = withShortcutDetails(menuItems, state.shortcutLabel);
+  const items = withShortcutDetails(
+    menuItems,
+    state.shortcutLabel,
+    state.canToggleUnread !== false,
+  );
   return state.canOperate ? items : lockForReadOnly(items, state.canTriage === true);
 }

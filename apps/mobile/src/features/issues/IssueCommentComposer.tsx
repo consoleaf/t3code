@@ -5,8 +5,9 @@ import {
   finishIssueCommentPost,
   issueCommentDraftAtom,
 } from "@t3tools/client-runtime/state/issues";
-import type { EnvironmentId, IssueCommentAudience } from "@t3tools/contracts";
-import { useGT } from "gt-react-native";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { IssueCommentAudience } from "@t3tools/contracts/issue";
+import { useMessages, useGT } from "gt-react-native";
 import { useContext, useRef, useState } from "react";
 import { Platform, View } from "react-native";
 import Animated from "react-native-reanimated";
@@ -61,6 +62,7 @@ export function IssueCommentComposer(props: {
   readonly onHeightChange: (height: number) => void;
   readonly onFocusChange: (focused: boolean) => void;
 }) {
+  const m = useMessages();
   const gt = useGT();
   const registry = useContext(RegistryContext);
   const draftAtom = issueCommentDraftAtom(props.environmentId, props.issueUrl);
@@ -86,14 +88,18 @@ export function IssueCommentComposer(props: {
   const voiceInput = useVoiceInputController({
     ownerKey: props.ownerKey,
     label: props.label,
-    readDraftMessage: () => registry.get(draftAtom).body,
+    readDraftMessage: () => {
+      const current = registry.get(draftAtom);
+      // A posting comment refuses edits, so dictation keeps its recording instead of losing it.
+      return current.posting ? null : current.body;
+    },
     selection,
-    disabled: props.blocked !== null,
+    disabled: props.blocked !== null || posting,
     hidden: props.blocked !== null,
     onChangeDraftMessage: changeDraft,
     onChangeSelection: setSelection,
   });
-  const voicePresentation = resolveVoiceComposerPresentation(voiceInput.state);
+  const voicePresentation = resolveVoiceComposerPresentation(voiceInput.state, m);
   // The bars cover the draft from the start of recording until the transcript lands.
   const dictationCoversDraft =
     !voiceInput.draftHadText &&
@@ -295,6 +301,7 @@ export function IssueCommentComposer(props: {
               <ComposerDictationError
                 error={voiceInput.state.phase === "error" ? voiceInput.state.error : null}
                 code={voiceInput.state.errorCode}
+                onRetry={voiceInput.retry}
                 onDismiss={voiceInput.cancel}
               />
               {props.audiences ? (

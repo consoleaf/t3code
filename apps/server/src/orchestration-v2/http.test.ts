@@ -1,18 +1,29 @@
+import type { AuthEnvironmentScope } from "@t3tools/contracts/auth";
 import {
   AuthSessionId,
-  type AuthEnvironmentScope,
   CheckpointId,
   CheckpointRef,
   CheckpointScopeId,
-  EnvironmentAuthenticatedAuth,
-  EnvironmentAuthenticatedPrincipal,
-  EnvironmentHttpApi,
   EnvironmentId,
   EventId,
   MessageId,
   NodeId,
+  ProviderThreadId,
+  RunId,
+  ThreadId,
+  TurnItemId,
+} from "@t3tools/contracts/baseSchemas";
+import { PROVIDER_SEND_TURN_MAX_FILE_BYTES } from "@t3tools/contracts/chatAttachment";
+import {
   ORCHESTRATION_PROTOCOL_HEADER,
   ORCHESTRATION_PROTOCOL_VERSION_TEXT,
+} from "@t3tools/contracts/environment";
+import {
+  EnvironmentAuthenticatedAuth,
+  EnvironmentAuthenticatedPrincipal,
+  EnvironmentHttpApi,
+} from "@t3tools/contracts/environmentHttp";
+import {
   OrchestrationV2AppThread,
   OrchestrationV2ConversationMessage,
   OrchestrationV2ProviderThread,
@@ -24,14 +35,8 @@ import {
   OrchestrationV2ThreadHistoryPage,
   OrchestrationV2TurnItem,
   OrchestrationV2ThreadTranscript,
-  PROVIDER_SEND_TURN_MAX_FILE_BYTES,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  ProviderThreadId,
-  RunId,
-  ThreadId,
-  TurnItemId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestrationV2";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { expect, it } from "@effect/vitest";
 import { boundedSnapshotProjection } from "@t3tools/shared/orchestrationV2BoundedSnapshot";
 import { restoreHistoryPageBodies } from "@t3tools/shared/orchestrationV2DedupedBodies";
@@ -39,7 +44,10 @@ import { threadTranscriptHeader } from "@t3tools/shared/threadTranscript";
 import * as Effect from "effect/Effect";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as PubSub from "effect/PubSub";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Statement from "effect/sql/Statement";
@@ -55,7 +63,10 @@ import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerSettings from "../serverSettings.ts";
 
 import * as OrchestrationEventStore from "../persistence/OrchestrationEventStore.ts";
-import { ProjectEnrichmentService } from "../project/ProjectEnrichmentService.ts";
+import {
+  type ProjectEnrichmentChange,
+  ProjectEnrichmentService,
+} from "../project/ProjectEnrichmentService.ts";
 import * as OrchestrationHttp from "./http.ts";
 import { OrchestratorProjectionError } from "./Orchestrator.ts";
 import { EventSinkV2 } from "./EventSink.ts";
@@ -67,7 +78,7 @@ import {
   encodeThreadHistoryCursor,
   THREAD_HISTORY_DETACH_MIN_ROWS,
 } from "./threadHistoryPaging.ts";
-import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
+import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
 
 class TranscriptTestApi extends HttpApi.make("environment").add(
   EnvironmentHttpApi.groups.orchestration,
@@ -211,7 +222,28 @@ const serveOrchestrationHttp = (
               }),
         ),
       ),
-      Layer.provide(Layer.mock(ProjectEnrichmentService)({})),
+      Layer.provide(
+        Layer.effect(
+          ProjectEnrichmentService,
+          Effect.gen(function* () {
+            const changes = yield* PubSub.unbounded<ProjectEnrichmentChange>();
+            const empty = {
+              repositoryIdentity: null,
+              faviconPath: null,
+              repositoryIdentityResolved: false,
+            };
+            return ProjectEnrichmentService.of({
+              peek: () => Effect.succeed(empty),
+              request: () => Effect.void,
+              getAvailable: () => Effect.succeed(empty),
+              readRepositoryIdentity: () => Effect.succeed(null),
+              invalidate: () => Effect.void,
+              refreshRepositoryIdentity: () => Effect.void,
+              subscribeChanges: PubSub.subscribe(changes),
+            });
+          }),
+        ),
+      ),
       Layer.provide(HttpPlatform.layer),
       Layer.provide(Etag.layerWeak),
       Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerDigest)),
@@ -382,6 +414,56 @@ it.effect("exports full history with size, scope, and missing-thread checks", ()
 
 const decodeThreadSnapshot = Schema.decodeUnknownSync(
   Schema.toCodecJson(OrchestrationV2ThreadDetailSnapshot),
+);
+
+it.effect("shares a fresh full snapshot across requests queued behind an older read", () =>
+  Effect.gen(function* () {
+    const started = yield* Deferred.make<void>();
+    const release = yield* Deferred.make<void>();
+    let reads = 0;
+    const holdFirst: ThreadManagementService.ThreadManagementServiceShape["getThreadSnapshot"] = (
+      id,
+    ) =>
+      Context.get(services, ThreadManagementService.ThreadManagementService)
+        .getThreadSnapshot(id)
+        .pipe(
+          Effect.tap(() =>
+            ++reads === 1
+              ? Deferred.succeed(started, undefined).pipe(Effect.andThen(Deferred.await(release)))
+              : Effect.void,
+          ),
+        );
+    const { services, eventSink, handler } = yield* serveOrchestrationHttp(() => true, holdFirst);
+    const read = Effect.promise(async (signal) => {
+      const response = await handler(
+        new Request(`http://localhost/api/orchestration/threads/${thread.id}`, {
+          headers: { [ORCHESTRATION_PROTOCOL_HEADER]: ORCHESTRATION_PROTOCOL_VERSION_TEXT },
+          signal,
+        }),
+      );
+      return decodeThreadSnapshot(await response.json()).projection.turnItems.length;
+    });
+    const fork = Effect.forkChild(read, { startImmediately: true });
+    const first = yield* fork;
+    yield* Deferred.await(started);
+    yield* eventSink.write({
+      events: [
+        {
+          id: EventId.make("new-item"),
+          type: "turn-item.updated",
+          threadId: thread.id,
+          occurredAt: now,
+          payload: items[0]!,
+        },
+      ],
+    });
+    const others = yield* Effect.all([fork, fork, fork]);
+    yield* Deferred.succeed(release, undefined);
+    expect(yield* Effect.forEach([first, ...others], Fiber.join)).toEqual([0, 1, 1, 1]);
+    expect(reads).toBe(2);
+    expect(yield* read).toBe(1);
+    expect(reads).toBe(3);
+  }),
 );
 
 it.effect("streams the full snapshot with the endpoint's errors", () =>
@@ -1846,5 +1928,12 @@ it.effect(
         (r) => r.item.runId === runId && r.item.deferredWork !== undefined,
       );
       expect(detachedActivityAnchor?.item.deferredWork?.deferredTurn).toBe(true);
+
+      const start = yield* historyPage(
+        "&deferWork=1&deferTurns=1&detach=1&throughStart=1",
+        detachedCursor,
+      );
+      expect(start.detached).toBe(true);
+      expect(start.items[0]?.sourceItemId).toBe("item:compat:u");
     }),
 );

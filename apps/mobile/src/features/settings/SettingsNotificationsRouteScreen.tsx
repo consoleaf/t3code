@@ -1,29 +1,39 @@
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
-import { msg, useGT, useMessages } from "gt-react-native";
+import { getMessages, msg, useGT, useMessages } from "gt-react-native";
 import * as Dialog from "../../components/ui/Dialog";
 import { managedCapabilityDenial } from "@t3tools/client-runtime/contract-labels";
 import {
+  environmentWriteFailure,
+  writeToEnvironments,
+} from "@t3tools/client-runtime/environment-matrix";
+import {
+  PHONE_ALERT_HOLD_DESCRIPTION,
+  PHONE_ALERT_HOLD_TITLE,
+  phoneAlertHoldTargets,
+} from "@t3tools/client-runtime/phone-alert-hold";
+import { scopedSwitch } from "@t3tools/client-runtime/scoped-switch";
+import {
   AuthRelayConfigureScope,
   AuthRelayWriteScope,
-  type EnvironmentId,
-} from "@t3tools/contracts";
-import { readEnvironmentScope } from "../../state/session";
+  AuthSettingsWriteScope,
+} from "@t3tools/contracts/auth";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { useEnvironments } from "../../state/environments";
+import { readEnvironmentScope, useEnvironmentsWithScope } from "../../state/session";
 import { appAtomRegistry } from "../../state/atom-registry";
 import { serverEnvironment } from "../../state/server";
 import { ScreenScrollView as ScrollView } from "../../components/ui/ScreenScrollView";
 import { useAuth } from "@clerk/expo";
 import { useAtomSet, useAtomValue } from "@effect/atom-react";
 import * as Notifications from "expo-notifications";
-import { useNavigation } from "@react-navigation/native";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Schema from "effect/Schema";
-import { AsyncResult } from "effect/reactivity";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { useRef, useState, useSyncExternalStore } from "react";
 import { Linking, Platform } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
-import { m as resolveMessage } from "../../i18n/messages";
 
 import { AppText as Text } from "../../components/ui/AppText";
 import {
@@ -69,6 +79,7 @@ import { SettingsSection } from "./components/SettingsSection";
 import { SettingsSwitchRow } from "./components/SettingsSwitchRow";
 import { SettingsScreen } from "./components/SettingsScreen";
 import { resolveAgentAwarenessPlatformPresentation } from "./SettingsRouteScreen.logic";
+import { openAccount } from "../layout/account-presentation";
 
 const updateLiveActivityPreference = createEnvironmentCommand(connectionAtomRuntime, {
   label: "updateLiveActivityPreference",
@@ -93,6 +104,7 @@ const updateEnvironmentPreference = Effect.fn("updateEnvironmentPreference")(fun
   environmentId: EnvironmentId,
   enabled: boolean,
 ) {
+  const resolveMessage = yield* Effect.promise(() => getMessages());
   const exit = yield* Effect.exit(
     updateLiveActivityPreference.run(appAtomRegistry, { environmentId, input: enabled }),
   );
@@ -110,6 +122,7 @@ const linkEnvironmentWithPreference = Effect.fn("linkEnvironmentWithPreference")
   environmentId: EnvironmentId,
   input: { readonly clerkToken: string; readonly liveActivitiesEnabled: boolean },
 ) {
+  const resolveMessage = yield* Effect.promise(() => getMessages());
   const exit = yield* Effect.exit(
     linkLiveActivityEnvironment.run(appAtomRegistry, { environmentId, input }),
   );
@@ -189,6 +202,36 @@ function useNotificationsReady(): boolean {
   );
 }
 
+function PhoneAlertHoldRow() {
+  const m = useMessages();
+  const { environments } = useEnvironments();
+  const writable = useEnvironmentsWithScope(environments, AuthSettingsWriteScope);
+  const updateSettings = useAtomCommand(serverEnvironment.updateSettings, { reportFailure: false });
+  const [saving, setSaving] = useState<boolean | null>(null);
+  const targets = phoneAlertHoldTargets(environments, (id) => writable.has(id));
+  if (targets.length === 0) return null;
+  const state = scopedSwitch(targets, m);
+  const save = async (on: boolean) => {
+    setSaving(on);
+    const outcome = await writeToEnvironments(state.writes(on), ({ environmentId }) =>
+      updateSettings({ environmentId, input: { patch: { holdPhoneAlertsAtComputer: on } } }),
+    );
+    setSaving(null);
+    const failure = environmentWriteFailure(outcome, m);
+    if (failure !== null) Dialog.alert(failure.title, failure.message);
+  };
+  return (
+    <SettingsSwitchRow
+      icon="desktopcomputer"
+      label={m(PHONE_ALERT_HOLD_TITLE)}
+      subtitle={[m(PHONE_ALERT_HOLD_DESCRIPTION), state.note].filter(Boolean).join("\n")}
+      disabled={state.disabled || saving !== null}
+      value={saving ?? (state.mixed ? null : state.value)}
+      onValueChange={(on) => void save(on)}
+    />
+  );
+}
+
 export function SettingsNotificationsRouteScreen() {
   const gt = useGT();
   if (!hasCloudPublicConfig()) {
@@ -220,7 +263,6 @@ function ConfiguredSettingsNotificationsRouteScreen() {
       ? gt`Install a newer app build to enable notifications`
       : agentAwarenessPlatform.subtitle;
   const insets = useSafeAreaInsets();
-  const navigation = useNavigation();
   const { getToken, isLoaded, isSignedIn } = useAuth({ treatPendingAsSignedOut: false });
   const { savedConnectionsById } = useSavedRemoteConnections();
   const notificationStatus = useAtomValue(notificationStatusAtom);
@@ -276,7 +318,7 @@ function ConfiguredSettingsNotificationsRouteScreen() {
         Dialog.alert(
           gt`Notifications unavailable`,
           error instanceof Error
-            ? (errorDisplayMessage(error, resolveMessage) ?? error.message)
+            ? (errorDisplayMessage(error, m) ?? error.message)
             : gt`Could not request notification permission.`,
         );
       }
@@ -340,7 +382,7 @@ function ConfiguredSettingsNotificationsRouteScreen() {
         { text: gt`Cancel`, style: "cancel" },
         {
           text: gt`Continue`,
-          onPress: () => navigation.navigate("SettingsAuth"),
+          onPress: openAccount,
         },
       ],
     );
@@ -363,7 +405,7 @@ function ConfiguredSettingsNotificationsRouteScreen() {
         Dialog.alert(
           gt`Ongoing activity unavailable`,
           error instanceof Error
-            ? (errorDisplayMessage(error, resolveMessage) ?? error.message)
+            ? (errorDisplayMessage(error, m) ?? error.message)
             : gt`Could not enable agent notifications.`,
         );
         return;
@@ -391,7 +433,7 @@ function ConfiguredSettingsNotificationsRouteScreen() {
           ? gt`Ongoing activity unavailable`
           : gt`Live Activities unavailable`,
         error instanceof Error
-          ? (errorDisplayMessage(error, resolveMessage) ?? error.message)
+          ? (errorDisplayMessage(error, m) ?? error.message)
           : gt`Could not enable agent activity updates.`,
       );
       return;
@@ -429,7 +471,7 @@ function ConfiguredSettingsNotificationsRouteScreen() {
             ? gt`Ongoing activity unavailable`
             : gt`Live Activities unavailable`,
           error instanceof Error
-            ? (errorDisplayMessage(error, resolveMessage) ?? error.message)
+            ? (errorDisplayMessage(error, m) ?? error.message)
             : gt`Could not enable agent activity updates.`,
         );
       }
@@ -521,7 +563,7 @@ function ConfiguredSettingsNotificationsRouteScreen() {
           ? gt`Ongoing activity unavailable`
           : gt`Live Activities unavailable`,
         error instanceof Error
-          ? (errorDisplayMessage(error, resolveMessage) ?? error.message)
+          ? (errorDisplayMessage(error, m) ?? error.message)
           : gt`Could not turn off agent activity updates.`,
       );
       return;
@@ -607,6 +649,7 @@ function ConfiguredSettingsNotificationsRouteScreen() {
             value={notificationsOnlyWhenNeeded}
             onValueChange={(value) => void handleOnlyWhenNeededChange(value)}
           />
+          <PhoneAlertHoldRow />
           <SettingsSwitchRow
             disabled={
               !agentAwarenessPlatform.supported ||

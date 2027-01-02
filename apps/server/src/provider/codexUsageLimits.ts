@@ -3,12 +3,13 @@ import type {
   ServerProviderResetCredits,
   ServerProviderUsageLimits,
   ServerProviderUsageWindow,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/providerUsageLimits";
 import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
 import type * as CodexErrors from "effect-codex-app-server/errors";
 
 import { clampPercent, makeUsageLimits } from "@t3tools/provider-core/server/usageLimits";
+import { planUsageWindows } from "@t3tools/shared/usageLimits";
 
 interface CodexRateLimitWindow {
   readonly usedPercent: number;
@@ -193,7 +194,7 @@ export function activeCodexUsageLimit(
   if (!snapshot) return undefined;
   const nowMs = now === undefined ? undefined : DateTime.toEpochMillis(now);
   let resetAt: string | undefined;
-  for (const window of codexRateLimitsToWindows(snapshot)) {
+  for (const window of planUsageWindows("codex", codexRateLimitsToWindows(snapshot))) {
     if (window.usedPercent < 100) continue;
     // All exhausted windows must reset before a continuation can run.
     if (!window.resetsAt) return { resetAt: null };
@@ -213,6 +214,8 @@ export function codexUsageLimitResetAt(
 
 const CODEX_RESET_TEXT =
   /[Tt]ry again at (?:([A-Z][a-z]{2}) (\d{1,2})(?:st|nd|rd|th), (\d{4}) )?(\d{1,2}):(\d{2}) ([AP]M)\./;
+// The Retry-After deadline Codex adds once it gives up on 429s.
+const CODEX_RETRY_AT_TEXT = /[Tt]ry again at (\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2}) UTC\./;
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
 /** The zone Codex prints reset times in: its own `TZ`, else the server's. */
@@ -236,6 +239,13 @@ export function codexMessageResetAt(
   failedAt: DateTime.DateTime,
   zone: DateTime.TimeZone,
 ): string | null {
+  const retryAt = CODEX_RETRY_AT_TEXT.exec(message);
+  if (retryAt) {
+    return Option.match(DateTime.make(`${retryAt[1]}T${retryAt[2]}Z`), {
+      onNone: () => null,
+      onSome: (at) => (DateTime.isGreaterThan(at, failedAt) ? DateTime.formatIso(at) : null),
+    });
+  }
   const match = CODEX_RESET_TEXT.exec(message);
   if (!match) return null;
   const [, month, day, year, hour, minute, meridiem] = match;

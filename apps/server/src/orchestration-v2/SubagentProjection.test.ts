@@ -1,24 +1,29 @@
 import { assert, it } from "@effect/vitest";
 import {
-  type ModelSelection,
+  EnvironmentId,
   NodeId,
   RunId,
   RunAttemptId,
   MessageId,
   EventId,
   TurnItemId,
-  type OrchestrationV2Run,
-  type OrchestrationV2AppThread,
   ProjectId,
-  ProviderInstanceId,
   ProviderThreadId,
   ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import { IssueTrackerKind } from "@t3tools/contracts/issue";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type {
+  OrchestrationV2Run,
+  OrchestrationV2AppThread,
+} from "@t3tools/contracts/orchestrationV2";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as DateTime from "effect/DateTime";
 
 import {
   delegatedTaskProgress,
   subagentResultForRun,
+  makeSubagentChildThread,
   makeSubagentConversationArtifacts,
   subagentThreadTitle,
 } from "@t3tools/provider-core/server/subagentProjection";
@@ -95,6 +100,50 @@ function taskFixture() {
   };
   return { projection: { ...projection, runs: [run] }, run };
 }
+
+it("starts a subagent child with none of the parent's issues or linked threads", () => {
+  const parent: OrchestrationV2AppThread = {
+    ...makeParentThread(),
+    issues: [
+      {
+        tracker: IssueTrackerKind.make("github"),
+        host: "github.com",
+        scope: "acme/widgets",
+        key: "42",
+        projectId: ProjectId.make("project:subagent-snooze"),
+        url: "https://github.com/acme/widgets/issues/42",
+        source: "agent",
+        linkedAt: "2026-07-24T09:01:00.000Z",
+        displayKey: "#42",
+        title: "Parent's issue",
+      },
+    ],
+    linkedThreads: [
+      {
+        claimId: "claim:parent",
+        environmentId: EnvironmentId.make("environment:attic"),
+        threadId: ThreadId.make("thread:attic"),
+        label: "Attic",
+        title: "Taken thread",
+        modelSelection: parentModelSelection,
+      },
+    ],
+  };
+  const child = makeSubagentChildThread({
+    parentThread: parent,
+    childThreadId: ThreadId.make("thread:subagent-child"),
+    parentNodeId: NodeId.make("node:delegated-task"),
+    activeProviderThreadId: null,
+    providerInstanceId: parentProviderInstanceId,
+    modelSelection: parentModelSelection,
+    title: "Child",
+    now: childCreatedAt,
+    createdBy: "agent",
+    creationSource: "mcp",
+  });
+  assert.deepStrictEqual(child.issues ?? [], []);
+  assert.strictEqual(child.linkedThreads, undefined);
+});
 
 it("truncates long subagent titles at a grapheme boundary", () => {
   const title = subagentThreadTitle({
